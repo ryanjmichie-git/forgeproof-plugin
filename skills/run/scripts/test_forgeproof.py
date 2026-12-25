@@ -4947,6 +4947,15 @@ class TestFormatIdentity:
             else:  # required, dependentRequired, enum: no list may name them
                 assert not tolerated & {v for v in node if isinstance(v, str)}
 
+        patterns = [node["pattern"] for node in walk(schema)
+                    if isinstance(node, dict)
+                    and isinstance(node.get("pattern"), str)]
+        assert len(patterns) == 5
+        for pattern in patterns:
+            outside_classes = re.sub(r"\\.|\[(?:\\.|[^\]\\])*\]", "", pattern)
+            assert "$" not in outside_classes, pattern
+            assert "." not in outside_classes, pattern
+
         attestation = props["attestation"]
         if "$ref" in attestation:
             assert attestation["$ref"].startswith("#/")

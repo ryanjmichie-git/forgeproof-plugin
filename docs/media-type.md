@@ -298,7 +298,7 @@ Optional and cosmetic: editors treat `.rpack` as plain text unless told otherwis
   "json.schemas": [
     {
       "fileMatch": ["*.rpack"],
-      "url": "https://raw.githubusercontent.com/ryanjmichie-git/forgeproof-plugin/v1.4.0/schemas/forgeproof-rpack-1.schema.json"
+      "url": "https://raw.githubusercontent.com/ryanjmichie-git/forgeproof-plugin/v1.4.1/schemas/forgeproof-rpack-1.schema.json"
     }
   ]
 }

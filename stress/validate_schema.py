@@ -106,6 +106,30 @@ def float_count(b: dict) -> None:
     b["evaluation"]["tests_passed"] = 1.5
 
 
+def version_lf(b: dict) -> None:
+    b["version"] += "\n"
+
+
+def public_key_lf(b: dict) -> None:
+    b["public_key"] += "\n"
+
+
+def public_key_cr_in_comment(b: dict) -> None:
+    b["public_key"] += " a\rb"
+
+
+def signature_lf(b: dict) -> None:
+    b["signature"] += "\n"
+
+
+def root_digest_lf(b: dict) -> None:
+    b["root_digest"] += "\n"
+
+
+def payload_lf(b: dict) -> None:
+    b["attestation"]["dsseEnvelope"]["payload"] += "\n"
+
+
 # (mutation, expected instance path, expected failing keyword)
 NEGATIVES = [
     (wrong_format, "/format", "const"),
@@ -113,6 +137,12 @@ NEGATIVES = [
     (version_2, "/version", "pattern"),
     (two_signatures, "/attestation/dsseEnvelope/signatures", "maxItems"),
     (float_count, "/evaluation/tests_passed", "type"),
+    (version_lf, "/version", "pattern"),
+    (public_key_lf, "/public_key", "pattern"),
+    (public_key_cr_in_comment, "/public_key", "pattern"),
+    (signature_lf, "/signature", "pattern"),
+    (root_digest_lf, "/root_digest", "pattern"),
+    (payload_lf, "/attestation/dsseEnvelope/payload", "pattern"),
 ]
 
 

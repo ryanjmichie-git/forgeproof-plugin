@@ -169,7 +169,7 @@ Bundles are always produced regardless of status. The status tells reviewers whe
 
 The format has a normative specification, [`skills/run/references/rpack-format.md`](skills/run/references/rpack-format.md), and a media type name: `application/vnd.forgeproof.rpack+json` (vendor tree; status: [docs/media-type.md](docs/media-type.md)). A name is not a trust signal, and it is never written into a bundle — `format` and `version` remain the in-band identity.
 
-A JSON Schema (2020-12) for format 1.x ships at [`schemas/forgeproof-rpack-1.schema.json`](schemas/forgeproof-rpack-1.schema.json). Its immutable, tag-pinned `$id` is `https://raw.githubusercontent.com/ryanjmichie-git/forgeproof-plugin/v1.4.0/schemas/forgeproof-rpack-1.schema.json`. It describes the specification's member table and allows unknown members at every level. It is for editors and tooling: `verify` never reads it.
+A JSON Schema (2020-12) for format 1.x ships at [`schemas/forgeproof-rpack-1.schema.json`](schemas/forgeproof-rpack-1.schema.json). Its immutable, tag-pinned `$id` is `https://raw.githubusercontent.com/ryanjmichie-git/forgeproof-plugin/v1.4.1/schemas/forgeproof-rpack-1.schema.json`. It describes the specification's member table and allows unknown members at every level. It is for editors and tooling: `verify` never reads it.
 
 GitHub renders a `.rpack` as JSON, in the file view and in diffs, if your repository's `.gitattributes` carries this line:
 
