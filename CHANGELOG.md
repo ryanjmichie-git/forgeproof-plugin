@@ -171,13 +171,21 @@ which has none of these fixes.
   `UnicodeEncodeError` traceback: exit 1 and nothing on standard output, in
   JSON, `--strict`, and markdown alike. The file is now written as UTF-8,
   and the bundle verifies (exit 0). This is a deliberate change of exit code
-  on a genuine bundle, from 1 to 0. It applies wherever the system's
-  encoding cannot encode the comment: in practice Windows, and also a POSIX
-  locale that is not UTF-8 (seen on Linux with an ASCII locale and Python's
-  UTF-8 mode switched off). Where the encoding can encode the comment,
-  v1.4.0 already verified the bundle and the output is byte-identical; that
-  was run on Linux under WSL with a UTF-8 locale and on Windows with
-  Python's UTF-8 mode, and not on macOS.
+  on a genuine bundle, from 1 to 0. Every bundle with such a comment
+  changes, not only a genuine one: where v1.4.0 printed the traceback,
+  `verify` now gives the verdict the same bundle gets with an ASCII comment.
+  One whose artifact was modified, that is signed by another key, or whose
+  content was edited reads its usual failure (exit 1); one whose chain file
+  is missing verifies with one warning (exit 0, or exit 1 under `--strict`).
+  The change applies wherever Python's locale encoding cannot encode the
+  comment. On Windows that encoding is the ANSI code page. On POSIX the
+  crash was seen only on Linux under the C locale with Python's UTF-8 mode
+  and locale coercion switched off (`PYTHONUTF8=0 PYTHONCOERCECLOCALE=0`):
+  with `LC_ALL=C` alone Python turns its UTF-8 mode on and v1.4.0 verifies,
+  and no legacy locale such as ISO-8859-1 was run. Where the encoding can
+  encode the comment, v1.4.0 already gave these verdicts and the output is
+  byte-identical; that was run on Linux under WSL with a UTF-8 locale and on
+  Windows with Python's UTF-8 mode, and not on macOS.
 - **The JSON Schema's patterns mean the same under Python's `re` as under
   ECMA-262.** In the five patterns `$` became `(?![\s\S])`, and the `.` in
   the `public_key` comment became `[^\n\r\u2028\u2029]`. Under ECMA-262 the
@@ -203,9 +211,9 @@ which has none of these fixes.
   markdown, lenient and strict. On the genuine cases it requires stdout,
   stderr, and the exit code to be equal byte for byte; every other case has
   to give the outcome a ledger names for it, and an unlisted difference
-  fails the run. Run locally before this entry was written: Windows, 96
-  cases (51 genuine, 45 ledger), 0 unlisted differences; Linux under WSL,
-  89 cases (48 genuine, 41 ledger), 0 unlisted differences. A
+  fails the run. Run locally before this entry was written: Windows, 100
+  cases (52 genuine, 48 ledger), 0 unlisted differences; Linux under WSL,
+  93 cases (52 genuine, 41 ledger), 0 unlisted differences. A
   `verify-differential` CI job runs it on Ubuntu, macOS, and Windows. That
   job has not run on a hosted runner yet, and the harness has not been run
   on macOS at all.
@@ -213,10 +221,11 @@ which has none of these fixes.
   schema patterns as ECMA-262 regular expressions over a fixed corpus, and
   six more invalid documents in the schema driver (11 in all). Not yet run
   on a hosted runner either.
-- 77 tests (311 → 388): path confinement, the outside-path outcomes and
+- 79 tests (311 → 390): path confinement, the outside-path outcomes and
   their independence from what is at the path, the malformed-input rows,
   the gate's byte-order mark, the `ssh-keygen` capability checks in
-  preflight and `verify`, the schema's pattern forms, and a phrase list:
+  preflight and `verify`, the schema's pattern forms, the encoding of the
+  allowed-signers file, and a phrase list:
   nine wordings the documents used for the old path handling and the old
   OpenSSH floor, searched for in seven documents (this entry among them). It
   catches those wordings coming back, not a new way of saying the same
@@ -297,13 +306,26 @@ which has none of these fixes.
 - **"Clean errors" covers the inputs listed above, not every input.** Still
   a traceback, as in v1.4.0: a chain file that exists but cannot be opened;
   a lone surrogate in a member the markdown report prints, or in
-  `public_key`, `signature`, or `root_digest`; on Windows a character
-  outside the ANSI code page in `signature` or `root_digest` (run under
-  code page 1252; no bundle ForgeProof wrote has one, both members being
+  `public_key`, `signature`, or `root_digest`; a character in `signature`
+  or `root_digest` that Python's locale encoding cannot encode, which in
+  practice means Windows and a character outside the ANSI code page (run
+  under code page 1252, and on Linux under the C locale with Python's UTF-8
+  mode switched off; no bundle ForgeProof wrote has one, both members being
   ASCII, and the key comment, which a genuine bundle can carry, is fixed
   above); on POSIX a path component over 255 bytes or an over-long
   issue number. `verify` also still ends in a traceback when a file named
   `ssh-keygen` on `PATH` cannot be started (preflight reports that case).
+- **Creating a bundle with a key whose comment is not ASCII, where Python's
+  locale encoding is not UTF-8 (in practice Windows), goes wrong.**
+  Unchanged from v1.4.0 and not fixed in this release. `ssh-keygen` writes
+  the comment as UTF-8 and the engine reads the public key file in the
+  locale encoding. Under code page 1252, with comments given through
+  `ssh-keygen -C`, that read either ended in a `UnicodeDecodeError`
+  traceback (a Cyrillic `user@host`) or returned a garbled comment without
+  any error (`andré@café` came back as `andrÃ©@cafÃ©`), and what the read
+  returns is what the bundle records. With `PYTHONUTF8=1` every comment was
+  read correctly. Not tested: the default comment of an account whose name
+  has such characters, and a whole run with such a key.
 - On Windows the probe's 10-second limit is not a hard bound if
   `ssh-keygen.exe` is a launcher whose child keeps the output pipe open.
 - The checks on a recorded path and the read that follows are separate

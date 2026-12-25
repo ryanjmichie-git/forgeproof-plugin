@@ -241,7 +241,7 @@ Both hooks are registered twice, once for `python3` and once for `python`, so wh
 
 ## Testing & Validation
 
-ForgeProof includes 388 automated tests covering:
+ForgeProof includes 390 automated tests covering:
 
 - Utility functions (SHA-256, canonical JSON determinism)
 - Cryptographic primitives — the pure-stdlib RFC 8032 Ed25519 implementation is locked to the RFC's own test vectors and rejects malleable or non-canonical hostile encodings; DSSE/Sigstore encoding has golden-string tests

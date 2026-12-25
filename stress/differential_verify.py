@@ -115,10 +115,14 @@ MD_INCOMPLETE = "## \u26a0\ufe0f VERIFIED (incomplete \u2014 evidence missing)"
 MD_STRICT_FAILED = ("**FAILED under --strict:** required evidence is missing, "
                     "so this verification does not pass.")
 MD_VERIFIED = "## \u2705 VERIFIED"
+MD_TAMPER = "## \u274c TAMPER DETECTED"
+CHAIN_NOT_FOUND = "Chain file not found ("
 # user@host in Cyrillic and Devanagari: no Windows ANSI code page encodes
 # both (the East Asian ones have Cyrillic and CJK; none has Devanagari).
 KEY_COMMENT = ("\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c"
                "@\u0939\u094b\u0938\u094d\u091f")
+# Inside cp1252, outside ASCII.
+LATIN1_COMMENT = "jos\u00e9@h\u00f6st"
 
 SECRET = b"outside the project root\n"
 DIRECTORY = object()
@@ -369,6 +373,59 @@ def expect_verified() -> Expectation:
                     _check(v, "signature").get("status"), "ok")
         else:
             _eq(problems, "markdown heading", out.split("\n", 1)[0], MD_VERIFIED)
+        return problems
+    return check
+
+
+def expect_tampered(recorded: str) -> Expectation:
+    """X17, the artifact modified after signing: the tamper verdict."""
+    msg = f"Artifact tampered: {recorded} hash mismatch"
+
+    def check(fmt: str, strict: bool, rc: int, out: str, err: str) -> list[str]:
+        problems = _clean_exit(rc, 1, err)
+        if fmt == "json":
+            v = _verdict(problems, out)
+            if v is not None:
+                _eq(problems, "verified", v.get("verified"), False)
+                _eq(problems, "errors", v.get("errors"), [msg])
+                _eq(problems, "warnings", v.get("warnings"), [])
+                _eq(problems, "artifacts checked/missing/tampered",
+                    [v.get(k) for k in LEGACY_KEYS[4:]], [1, 0, 1])
+                _eq(problems, "signature check",
+                    _check(v, "signature").get("status"), "ok")
+        else:
+            _eq(problems, "markdown heading", out.split("\n", 1)[0], MD_TAMPER)
+        return problems
+    return check
+
+
+def expect_chain_missing() -> Expectation:
+    """X17, no chain file: verified with one warning, an error under --strict."""
+    def check(fmt: str, strict: bool, rc: int, out: str, err: str) -> list[str]:
+        problems = _clean_exit(rc, 1 if strict else 0, err)
+        if fmt == "json":
+            v = _verdict(problems, out)
+            if v is not None:
+                said, silent = ("errors", "warnings") if strict else (
+                    "warnings", "errors")
+                _eq(problems, "verified", v.get("verified"), not strict)
+                _eq(problems, silent, v.get(silent), [])
+                messages = v.get(said)
+                _eq(problems, f"{said} that begin with {CHAIN_NOT_FOUND!r}",
+                    [str(m).startswith((STRICT if strict else "") + CHAIN_NOT_FOUND)
+                     for m in (messages if isinstance(messages, list) else [])],
+                    [True])
+                _eq(problems, "chain_hash check",
+                    _check(v, "chain_hash").get("status"),
+                    "fail" if strict else "warn")
+                _eq(problems, "artifacts checked/missing/tampered",
+                    [v.get(k) for k in LEGACY_KEYS[4:]], [1, 0, 0])
+                _eq(problems, "signature check",
+                    _check(v, "signature").get("status"), "ok")
+        else:
+            _eq(problems, "markdown heading", out.split("\n", 1)[0], MD_INCOMPLETE)
+            _eq(problems, "markdown says FAILED under --strict",
+                MD_STRICT_FAILED in out.splitlines(), strict)
         return problems
     return check
 
@@ -950,29 +1007,51 @@ class Corpus:
     def key_comment(self) -> None:
         # The comment of public_key is free text inside what the bundle signs
         # (ssh-keygen's default is user@host). v1.4.0 wrote it to the
-        # allowed-signers file through the locale codec. Where that codec
-        # cannot encode it (Windows with an ANSI code page; a POSIX locale
-        # that is not UTF-8) a genuine bundle died of UnicodeEncodeError,
-        # exit 1; it now verifies (Step 0b, Ryan's decision I). Where the
-        # codec can encode it (a UTF-8 locale; on Windows code page 65001 or
-        # Python's UTF-8 mode) v1.4.0 verified it too, and the case is
-        # genuine. The engines inherit this process's environment but not
-        # its -X options, so a child is asked.
+        # allowed-signers file through the locale codec and died of
+        # UnicodeEncodeError (exit 1) where that codec cannot encode it: on
+        # Windows with an ANSI code page; on Linux seen only under the C
+        # locale with Python's UTF-8 mode and locale coercion switched off.
+        # The file is now UTF-8 (Step 0b, Ryan's decision I), so every bundle
+        # with such a comment gets the verdict it would get with an ASCII
+        # comment: verified, tampered, or incomplete. Where the codec can
+        # encode the comment (a UTF-8 locale; on Windows code page 65001 or
+        # Python's UTF-8 mode; cp1252 for the Latin-1 comment) v1.4.0 gave
+        # that verdict too and the case is genuine: the bytes handed to
+        # ssh-keygen may have changed (cp1252 before, UTF-8 now), the output
+        # may not. The engines inherit this process's environment but not its
+        # -X options, so a child is asked.
         codec = tool([sys.executable, "-c", "import locale; "
                       "print(locale.getpreferredencoding(False))"]).strip()
-        try:
-            KEY_COMMENT.encode(codec)
-        except UnicodeEncodeError:
-            name = f"X17 key comment the locale codec ({codec}) cannot encode"
-            expect = expect_verified()
-        else:
-            name = f"key comment in Cyrillic and Devanagari (locale codec {codec})"
-            expect = None
-        plain, self.public_key = self.public_key, " ".join(
-            [*self.public_key.split(" ")[:2], KEY_COMMENT])
-        proj = self.template("x-key-comment")
-        self.public_key = plain
-        self.verify(name, TEMPLATE_L1, proj, expect=expect)
+
+        def modify(proj: Path) -> None:
+            (proj / TEMPLATE_ARTIFACT).write_bytes(b"modified after signing\n")
+
+        both = "Cyrillic and Devanagari"
+        rows: list[tuple[str, str, str, Callable[[Path], None] | None,
+                         Expectation]] = [
+            (both, KEY_COMMENT, "", None, expect_verified()),
+            (both, KEY_COMMENT, ", artifact modified", modify,
+             expect_tampered(TEMPLATE_ARTIFACT)),
+            (both, KEY_COMMENT, ", chain file missing",
+             lambda proj: (proj / TEMPLATE_CHAIN).unlink(), expect_chain_missing()),
+            ("Latin-1", LATIN1_COMMENT, "", None, expect_verified()),
+        ]
+        plain = self.public_key
+        for i, (script, comment, state, edit, expect) in enumerate(rows):
+            self.public_key = " ".join([*plain.split(" ")[:2], comment])
+            proj = self.template(f"x-key-comment-{i}")
+            self.public_key = plain
+            if edit:
+                edit(proj)
+            try:
+                comment.encode(codec)
+            except UnicodeEncodeError:
+                self.verify(f"X17 key comment in {script}, which the locale "
+                            f"codec ({codec}) cannot encode{state}",
+                            TEMPLATE_L1, proj, expect=expect)
+            else:
+                self.verify(f"key comment in {script} (locale codec {codec})"
+                            f"{state}", TEMPLATE_L1, proj)
 
     def gate_bom(self) -> None:
         proj = self.root / "gate-bom" / "proj"

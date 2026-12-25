@@ -6888,18 +6888,36 @@ class TestKeyCommentOutsideAnsiCodePage:
         for _, out, _ in verdicts[2:]:
             assert out.splitlines()[0] == "## \u2705 VERIFIED"
 
-        # The same through the real command line, in the three forms.
-        for form in ([], ["--strict"], ["--format", "markdown"]):
-            r = subprocess.run(
-                [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
-                 ".forgeproof/issue-1.rpack", *form], cwd=proj,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                encoding="utf-8", timeout=60)
-            assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
-            if form == ["--format", "markdown"]:
-                assert r.stdout.splitlines()[0] == "## \u2705 VERIFIED"
-            else:
-                assert json.loads(r.stdout)["verified"] is True
+        # The same through the real command line, in the three forms. With a
+        # UTF-8 locale the allowed-signers file has the same bytes whether or
+        # not the write names UTF-8, so on Linux the runs are repeated under
+        # the C locale with Python's UTF-8 mode and locale coercion off: the
+        # locale codec is ASCII there, and a write that names no encoding
+        # fails. Linux only: that environment has not been run on macOS.
+        envs = [None]
+        if sys.platform == "linux":
+            c_locale = dict(os.environ, LC_ALL="C", PYTHONUTF8="0",
+                            PYTHONCOERCECLOCALE="0")
+            codec = subprocess.run(
+                [sys.executable, "-c",
+                 "import locale; print(locale.getpreferredencoding(False))"],
+                env=c_locale, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, encoding="utf-8", timeout=60).stdout.strip()
+            with pytest.raises(UnicodeEncodeError):
+                _NON_LATIN_COMMENT.encode(codec)
+            envs.append(c_locale)
+        for env in envs:
+            for form in ([], ["--strict"], ["--format", "markdown"]):
+                r = subprocess.run(
+                    [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+                     ".forgeproof/issue-1.rpack", *form], cwd=proj, env=env,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    encoding="utf-8", timeout=60)
+                assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
+                if form == ["--format", "markdown"]:
+                    assert r.stdout.splitlines()[0] == "## \u2705 VERIFIED"
+                else:
+                    assert json.loads(r.stdout)["verified"] is True
 
     def test_allowed_signers_file_is_utf8_whatever_the_locale_codec(
             self, monkeypatch):
