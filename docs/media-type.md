@@ -104,16 +104,20 @@ Security considerations:
    checked, with a verdict that is the same whether or not a file exists
    there, and the file behind it is not read: in the verifier's default
    mode tampering of that file is then not reported, and in its strict
-   mode the path fails verification. What remains is the second
-   directory: a document from an untrusted source, verified from a
-   directory that holds other files, can name a file under that
-   directory, and the verdict then discloses what the end of this
-   paragraph lists; verifying from the project itself, or from an empty
-   directory, avoids this. Earlier versions of the reference verifier
-   place no such limit on these paths (on Windows a recorded
-   network-share path is opened like any other path), so verifying a
-   document from an untrusted source with one of them can make it open a
-   file outside the project. What such a read discloses, through the
+   mode the path fails verification. What remains is those two
+   directories themselves. Unless the user names a project root, the
+   first is the directory the document was saved in (or the parent of
+   the ".forgeproof" directory it was saved in), and the second is
+   wherever the verifier is run. A document from an untrusted source
+   can name a file under either, and the verdict then discloses what the
+   end of this paragraph lists. Before verifying such a document, users
+   should place it in the project it claims to describe, or in an empty
+   directory, and run the verifier from there. Earlier versions of the
+   reference verifier place no such limit on these paths (on Windows a
+   recorded network-share path is opened like any other path), so
+   verifying a document from an untrusted source with one of them can
+   make it open a file outside the project. What such a read discloses,
+   through the
    verdict: whether a file exists there, whether an artifact path names
    a regular file, whether the file matches the digest recorded for it,
    and, for the chain file, whether it parses as JSON and, when it

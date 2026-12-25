@@ -6,7 +6,7 @@
 
 ## Summary
 
-ForgeProof is a local-only Claude Code plugin. It does not collect telemetry, does not phone home, does not transmit data to any server it controls, and does not read or write files outside your project directory and the system temp directory, with one read-side qualification: when `verify` does not find a file a bundle records inside the project it verifies, it looks inside the directory you run it from (see File System Access). Every claim in this document is verifiable from the source code in this repository.
+ForgeProof is a local-only Claude Code plugin. It does not collect telemetry, does not phone home, does not transmit data to any server it controls, and does not read or write files outside your project directory and the system temp directory, with one read-side qualification: `verify` reads the files a bundle records inside the directory the bundle was saved in and inside the directory you run it from, and neither has to be your project (see File System Access). Every claim in this document is verifiable from the source code in this repository.
 
 ---
 
@@ -77,14 +77,14 @@ At no point are private keys:
 
 ## File System Access
 
-**ForgeProof reads and writes only within your project directory and the system temp directory**, with one read-side qualification, stated under Reads: `verify` also looks inside the directory you run it from.
+**ForgeProof reads and writes only within your project directory and the system temp directory**, with one read-side qualification, stated under Reads: `verify` looks inside the directory a bundle was saved in and the directory you run it from, whichever directories those are.
 
 ### Reads
 - Project source files (to compute SHA-256 hashes for provenance)
 - `pyproject.toml`, `setup.cfg`, `setup.py`, `requirements.txt`, `package.json`, `go.mod` (to detect project toolchain)
 - `.gitignore` (to check if it exists)
 - `.forgeproof/` directory contents (chain files, `.rpack` bundles)
-- When you run `verify` on a bundle: the files at the artifact paths and the chain-file path the bundle records, read only inside the project root (the directory you name with `--project-root`; without that flag the directory above the bundle's `.forgeproof/` folder, or the bundle's own directory when it sits in no such folder) or, when a file is not found there, inside the directory you run `verify` from. A recorded path that leaves both is not read, and the verdict reports it as not checked, the same way whether or not a file exists there. What remains: a bundle from an untrusted source, verified from a directory that holds other files, can name a file under that directory, and the verdict then discloses whether that file exists and whether it matches the recorded digest. Run `verify` from the project you are verifying, or from an empty directory. Nothing is written in either place. (Stated in full in the format specification, `skills/run/references/rpack-format.md`, under Recorded paths.)
+- When you run `verify` on a bundle: the files at the artifact paths and the chain-file path the bundle records, read only inside two directories. The first is the project root: the directory you name with `--project-root`, and without that flag a directory taken from the path you give to `--rpack` (the parent of the folder named `.forgeproof` in that path; otherwise the directory part of that path; for a bare file name, the directory you run `verify` from). The second, used when a file is not found in the first, is the directory you run `verify` from. A recorded path that leaves both is not read, and the verdict reports it as not checked, the same way whether or not a file exists there. What remains: neither directory has to be the project the bundle describes. A bundle from an untrusted source can name a file under the directory it was saved in, or under the directory you run `verify` from, and the verdict then discloses whether that file exists, whether it is a regular file, and whether it matches the recorded digest. For a chain file found in the `.forgeproof/` folder of either directory the verdict discloses more: whether the file parses as JSON, how many blocks it holds, the first and last timestamps, the commit recorded in its last `finalize` block, and, in the markdown report, each block's index, action, and timestamp. The bundle's issue number can choose which `.json` file under that folder is read: on Windows a number such as `x/../sub/other` reaches `.forgeproof/sub/other.json`, and on Linux and macOS it does once a folder `.forgeproof/chain-x` exists. Before verifying a bundle you do not trust, put it in the project it claims to describe or in an empty directory, and run `verify` from there. Nothing is written in either place. (Stated in full in the format specification, `skills/run/references/rpack-format.md`, under Recorded paths.)
 
 ### Writes
 - `.forgeproof/chain-<issue>.json` — provenance hash chain
@@ -98,7 +98,7 @@ ForgeProof does not:
 - Write to `${CLAUDE_PLUGIN_DATA}`
 - Write to any directory outside the project root and system temp
 - Modify source files (Claude Code's Edit/Write tools do that; ForgeProof only records what changed)
-- Access other projects, home directory files, or system configuration (unless you run `verify` from such a directory: see the `verify` read stated above)
+- Access other projects, home directory files, or system configuration (unless a bundle you verify was saved in such a directory, or you run `verify` from one: see the `verify` read stated above)
 - Install MIME type definitions or modify `~/.local/share/mime`, `.gitattributes`, or editor settings — the files under `share/` are opt-in and documented only
 
 ---
@@ -190,7 +190,7 @@ The entire plugin is open source under the MIT license.
 
 | Date | Version | Change |
 |------|---------|--------|
-| 2026-12-25 | 1.4.1 | `verify` no longer reads recorded paths outside the project root: the read-side exception stated in 1.4.0 is narrowed to one case, a recorded file that is not found in the project and is then looked up inside the directory `verify` runs from. The engine's import list gains `stat` |
+| 2026-12-25 | 1.4.1 | `verify` reads the files a bundle records only inside two directories, the project root (by default taken from where the bundle is) and the directory `verify` runs from: the read-side exception stated in 1.4.0 is narrowed to those two, and what a bundle from an untrusted source can still learn there is listed under Reads. The engine's import list gains `stat` |
 | 2026-09-22 | 1.4.0 | Added the Timestamps row to the bundle table (the attestation's `startedOn` / `finishedOn`, and the chain file's per-block times — an omission corrected, not a new disclosure); the "does not" list gains the MIME-definition / `.gitattributes` / editor-settings line (the files under `share/` are opt-in and never installed); File System Access now states the one read outside the project: `verify` opens a bundle's recorded artifact and chain-file paths as given |
 | 2026-08-15 | 1.3.0 | **Corrected a live inaccuracy:** the bundle has always carried `username@hostname` in the public-key comment; the "no personal information" claim was false and is now stated accurately. Added the v1.3.0 additions: approver git email in approval blocks/attestation, the two attestation sidecar files, local in-process seed parsing for DSSE signing, refreshed stdlib import list |
 | 2026-07-03 | 1.1.0 | Updated hook scope to match v1.1.0 behavior (matcher `Bash\|PowerShell`, per-call spawn cost stated plainly, per-file lint); refreshed paths and command names after the skill rename |

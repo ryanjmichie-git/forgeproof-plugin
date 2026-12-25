@@ -22,7 +22,12 @@ which has none of these fixes.
 
 ### Security
 
-- **`verify` no longer reads recorded paths outside the project.** Through
+- **`verify` no longer opens a recorded path that lies outside both the
+  project root and the directory it is run from.** A path on a network
+  share or another drive, an absolute path elsewhere, and a `..` climb are
+  refused before any file-system call. Inside those two directories it
+  still reads what a bundle names; what that leaves open is the fourth item
+  of this section. Through
   v1.4.0, `verify` opened whatever path a bundle named: an artifact path that
   was absolute, that climbed with `..`, or that (on Windows) named a network
   share, and a chain file whose name is built from `issue.number`. Verifying
@@ -62,17 +67,32 @@ which has none of these fixes.
   v1.4.1 prints the "not checked" warning (exit 0, `complete: false`).
   `--strict` fails on the path itself. A plainly spelled in-project path
   keeps its tamper verdict.
-- **The working-directory lookup stays, and it is a residual exposure.** A
-  recorded path that is not found in the project root is still looked up
-  inside the directory `verify` runs from (the layout older than v1.2.0),
-  and so is the chain file, in every layout and with `--project-root` as
-  well. A bundle from an untrusted source, verified from a directory that
-  holds other files, can therefore still learn whether a file *under that
-  directory* exists and matches a digest. Keeping the bundle in
-  `.forgeproof/` does not prevent this. Running `verify` from the project
-  being verified, or from an empty directory, does. The companion Action
-  runs `verify` from the job's workspace, which is the checkout. Where
-  v1.4.0 had no bound, the bound is now a directory the user chose.
+- **Two lookups stay, and they are a residual exposure.** A recorded path
+  is looked up inside the project root and, when it is not found there,
+  inside the directory `verify` runs from (the layout older than v1.2.0).
+  So is the chain file, in every layout and with `--project-root` as well.
+  Neither directory has to be the project the bundle describes: without
+  `--project-root` the project root is taken from the path given to
+  `--rpack`, so it is where the bundle was saved (a loose bundle's own
+  directory; for `<dir>/.forgeproof/x.rpack`, the directory `<dir>`). A
+  bundle from an untrusted source can therefore still name a file under
+  either directory, and the verdict shows whether it exists, whether it is
+  a regular file, and whether it matches a digest. A chain file found in
+  the `.forgeproof/` directory of either one has part of its content shown
+  as well: the JSON verdict carries its block count, first and last
+  timestamps, and recorded commit, and the markdown report prints each
+  block's index, action, and timestamp. The issue number can steer that
+  lookup inside the `.forgeproof/` directory: on Windows a number such as
+  `x/../sub/other` reaches `.forgeproof/sub/other.json`, and on POSIX it
+  does once a directory `.forgeproof/chain-x` exists. Keeping the bundle in
+  `.forgeproof/` prevents none of this. Before verifying a bundle from an
+  untrusted source, put it in the project it claims to describe or in an
+  empty directory, and run `verify` from there. The companion Action runs
+  `verify` from the job's workspace. In the default workflow, with one
+  checkout and `project-root` left alone, the workspace is the checkout.
+  With a second checkout, files generated into the workspace, or another
+  `project-root`, the workspace holds more than the project. Where v1.4.0
+  had no bound, the bound is now two directories the user chose.
 
 ### Fixed
 
@@ -94,8 +114,9 @@ which has none of these fixes.
   same, "not checked", because nothing was checked; the root digest, chain,
   artifact, and attestation checks still report what they find.
 - **Preflight checks the OpenSSH 8.1 floor.** It used to look for
-  `ssh-keygen` on `PATH` and nothing more, and the engine's own strings said
-  "8.0+". The v1.4.0 entry below said those strings would wait for v1.5.0;
+  `ssh-keygen` on `PATH` and nothing more, and the engine's own strings
+  named 8.0 as the floor. The v1.4.0 entry below said those strings would
+  wait for v1.5.0;
   this release fixes them early. Preflight now runs one known-answer
   `ssh-keygen -Y verify` (message on stdin through a pipe, a 10-second
   timeout, no key generated), and its `ssh-keygen` entry carries an additive
@@ -112,8 +133,8 @@ which has none of these fixes.
 - **An error message or a verdict where v1.4.0 printed a traceback**, for
   these inputs, each still exit 1:
   - a bundle file that is not UTF-8 (UTF-16, UTF-32, a stray byte, a legacy
-    code page): `bundle is not UTF-8 text (<path>): <reason>` on standard
-    error, nothing on standard output;
+    code page): `forgeproof: error: bundle is not UTF-8 text (<path>):
+    <reason>` on standard error, nothing on standard output;
   - `version` that is an array or object: `Bundle malformed: version is an
     array or object`;
   - `artifacts` that is not an array, an entry that is not an object, an
@@ -133,9 +154,12 @@ which has none of these fixes.
   subjects also fails the subject check (`Attestation subjects do not match
   the bundle's artifacts`), and then the report reads TAMPER DETECTED. An
   entry that is not an object is left out of that comparison, so on its own
-  it does not have this effect. Scalars keep
-  v1.4.0's behaviour: `"version": 5` is one warning, and `"artifacts": {}`
-  is read as no artifacts.
+  it does not have this effect. Two things keep v1.4.0's behaviour: a
+  `version` that is a scalar or an unknown string (`5`, `null`, `"9.9.9"`)
+  is still one warning, and `artifacts` given as `{}` or `""` is still read
+  as no artifacts. Every other `artifacts` value that is not an array, and
+  every `evaluation` value that is not an object (`5`, `0`, `true`, `null`,
+  `"abc"`), went from a traceback to `Bundle malformed`.
 - **The JSON Schema's patterns mean the same under Python's `re` as under
   ECMA-262.** In the five patterns `$` became `(?![\s\S])`, and the `.` in
   the `public_key` comment became `[^\n\r\u2028\u2029]`. Under ECMA-262 the
@@ -174,9 +198,11 @@ which has none of these fixes.
 - 77 tests (311 → 388): path confinement, the outside-path outcomes and
   their independence from what is at the path, the malformed-input rows,
   the gate's byte-order mark, the `ssh-keygen` capability checks in
-  preflight and `verify`, the schema's pattern forms, and a sweep that keeps
-  the shipped documents from describing the old path handling or the 8.0
-  floor.
+  preflight and `verify`, the schema's pattern forms, and a phrase list:
+  nine wordings the documents used for the old path handling and the old
+  OpenSSH floor, searched for in seven documents (this entry among them). It
+  catches those wordings coming back, not a new way of saying the same
+  thing.
 
 ### Changed
 
@@ -189,8 +215,9 @@ which has none of these fixes.
   paths describes the confined verifier and what remains, and its "Published
   specification" names the v1.4.1 tag. Nothing has been submitted; the
   ledger line is unchanged.
-- `PRIVACY.md`: the read-side exception stated in 1.4.0 is narrowed to the
-  working-directory lookup.
+- `PRIVACY.md`: the read-side exception stated in 1.4.0 is narrowed to two
+  directories, the project root and the one `verify` runs from, with what a
+  bundle from an untrusted source can still learn there.
 - `README.md`: the install section leads with this repository's own
   marketplace (Anthropic deprecated its community marketplace repository on
   2026-12-08, and that listing stopped at v1.2.2); the hooks section says
@@ -241,9 +268,10 @@ which has none of these fixes.
   `Artifact is not a file` (exit 1) to the same outcome.
 - The seven legacy keys of `verify`'s JSON keep their names, order, and
   types; no key and no `checks` row is added. `hooks/hooks.json` is
-  byte-identical to v1.4.0. No new runtime dependency. Preflight is stricter
-  in one way: it fails on an `ssh-keygen` without `-Y`, which v1.4.0's
-  preflight passed, although signing needs `-Y sign`, also new in OpenSSH
+  byte-identical to v1.4.0. No new runtime dependency. Preflight is stricter:
+  it fails on an `ssh-keygen` without `-Y`, on one that does not answer
+  within 10 seconds, and on one that cannot be started. v1.4.0's preflight
+  passed all three, although signing needs `-Y sign`, also new in OpenSSH
   8.1.
 
 ### Known limits

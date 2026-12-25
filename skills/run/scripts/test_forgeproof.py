@@ -5077,22 +5077,33 @@ class TestFormatIdentity:
         assert offenders == []
 
     def test_docs_never_describe_unconfined_verify(self):
-        """From v1.4.1 verify confines recorded paths and the engine needs
-        OpenSSH 8.1: no shipped description may say otherwise. PRIVACY.md's
-        Changes table is history (its 1.4.0 row quotes the old behaviour)
-        and is not searched."""
+        """A list of wordings the documents used before v1.4.1 for the old
+        path handling and the old OpenSSH floor, searched for in the
+        documents that describe verify today. It catches those wordings
+        coming back, not every way of saying the same thing. History is not
+        searched: PRIVACY.md's Changes table (its 1.4.0 row quotes the old
+        behaviour) and every CHANGELOG entry but 1.4.1's."""
         policy, heading, history = (PLUGIN_ROOT / "PRIVACY.md").read_text(
             encoding="utf-8").partition("\n## Changes\n")
         assert heading and "| 1.4.0 |" in history
+        _, heading, rest = (PLUGIN_ROOT / "CHANGELOG.md").read_text(
+            encoding="utf-8").partition("\n## [1.4.1]")
+        entry, older, _ = rest.partition("\n## [1.4.0]")
+        assert heading and older
         docs = {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
-                for rel in (self.SPEC_PATH, "docs/media-type.md", "README.md",
+                for rel in (self.SPEC_PATH, "docs/media-type.md",
+                            "docs/branch-protection.md", "README.md",
                             "skills/verify/SKILL.md")}
         docs["PRIVACY.md"] = policy
+        docs["CHANGELOG.md [1.4.1]"] = entry
         offenders = []
         for rel, text in docs.items():
             flat = " ".join(text.lower().split())
             offenders += [f"{rel}: {phrase}" for phrase in (
-                "as given", "not confined", "does not confine", "8.0+")
+                "as given", "not confined", "does not confine", "8.0+",
+                "opens the paths a bundle records",
+                "follows the paths a bundle records", "opens whatever path",
+                "openssh 8.0", "openssh >= 8.0")
                 if phrase in flat]
         assert offenders == []
 
