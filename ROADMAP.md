@@ -22,7 +22,7 @@ This roadmap is directional, not a contract. Order is firm; timing is not. To in
 2. **Zero-dependency verification.** Verifying a bundle requires Python stdlib and nothing else — no pip installs, no API keys, no network. Optional trust tiers (Sigstore) may add tooling for *signing*, never for baseline *verification*.
 3. **Honest claims.** Provenance makes code attributable and tamper-evident, not safe. ForgeProof never implies a signed bundle means reviewed or secure code. Features that close the review gap (attested review) record verdicts verifiably; they don't launder trust.
 4. **Attest work, not models.** Per-change evidence over per-vendor stamps. No central authority required to verify a ForgeProof bundle. The record belongs to the repository it describes: it verifies without the model that did the work, the vendor that served it, or any service of ForgeProof's.
-5. **Algorithms are replaceable; evidence is not.** Every signature algorithm is retired eventually. A bundle names its algorithm through its public key type, the verifier accepts every key type any release ever emitted, and adding a stronger one never invalidates a bundle signed with an older one. ForgeProof never calls an algorithm broken on rumor and never calls one permanent.
+5. **Algorithms are replaceable; evidence is not.** Every signature algorithm is retired eventually. A bundle names the algorithm of each signature it carries through that signature's key type, the verifier accepts every key type any release ever emitted, and adding a stronger one never invalidates a bundle signed with an older one. ForgeProof never calls an algorithm broken on rumor and never calls one permanent.
 
 ---
 
@@ -136,17 +136,17 @@ A security patch to the verifier, in the tradition of v1.2.1 and v1.2.2: no bund
 
 ### 🧭 v1.5.0 — Identity, not just integrity
 
-**Narrative.** A self-generated key proves a bundle has not changed. It does not say who signed it, and the algorithm behind it now has a retirement date. This release answers both with the one tool ForgeProof already needs. A bundle can be signed with a key its author already holds and checked against a list of keys the verifier chose to trust — the way Git checks SSH-signed commits — and that key can be OpenSSH's hybrid of ML-DSA-44 and Ed25519. No certificate authority, no service, no new dependency. Identity here means exactly this: whoever controls a key you chose to trust. Every document says so, and none says more.
+**Narrative.** A self-generated key proves a bundle has not changed. It does not say who signed it, and the algorithm behind it now has a retirement date. This release answers both with the one tool ForgeProof already needs. A bundle can carry a second signature, from a key its author keeps, checked against a list of keys the verifier chose to trust — the way Git checks SSH-signed commits — and that key can be OpenSSH's hybrid of ML-DSA-44 and Ed25519. No certificate authority, no service, no new dependency. Identity here means exactly this: whoever controls a key you chose to trust. Every document says so, and none says more.
 
 **Major changes**
-- **Named signing keys.** Sign with an existing SSH signing key instead of a per-run key; `verify` takes a trusted-signers list and reports which entry signed. The per-run key stays the default and keeps meaning what it means today: tamper-evidence, not identity.
-- **Post-quantum hybrid signatures.** Emit and accept OpenSSH's `ssh-mldsa44-ed25519` key type through the same `ssh-keygen -Y` path. OpenSSH 10.6 or later is needed only for bundles that use it. Ed25519 bundles verify forever (Principle 1); nothing is re-issued.
+- **Named signing keys.** Add a signature from an SSH signing key the author keeps, beside the per-run key's; `verify` takes a trusted-signers list and reports which entry signed. Checking such a list needs OpenSSH 8.7 or later. The per-run key stays in every bundle and keeps meaning what it means today: tamper-evidence, not identity.
+- **Post-quantum hybrid signatures.** Emit and accept OpenSSH's `ssh-mldsa44-ed25519` key type for that signature, through the same `ssh-keygen -Y` path. OpenSSH 10.6 or later is needed only to check such a signer's signature; the bundle's integrity check is unchanged. Ed25519 bundles verify forever (Principle 1); nothing is re-issued.
 - **Identity display in verify output:** which key signed, with which algorithm, and whether the verifier was told to trust it.
 - **Measured builder identity.** Record the model that Claude Code reports to the plugin's hooks, where the host provides it, instead of the agent's own account.
 - **Key lifecycle docs:** rotation, revocation posture, algorithm retirement, and how per-run and named keys coexist in one history.
-- **What stays as it is.** The embedded Sigstore attestation keeps its per-run Ed25519 signature, the algorithm `cosign` verifies today; the named or hybrid key signs the bundle that contains it.
+- **What stays as it is.** The per-run Ed25519 key keeps signing the bundle and its embedded Sigstore attestation, so released verifiers and `cosign` see nothing they cannot check; the named or hybrid key adds its signature over the whole.
 
-**Success criteria:** a bundle signed with a named key verifies against a trusted-signers list with Python stdlib and `ssh-keygen` alone; a hybrid-signed bundle verifies on OpenSSH 10.6 or later; every Ed25519 bundle ever signed still verifies on every supported OpenSSH.
+**Success criteria:** a bundle signed with a named key verifies against a trusted-signers list with Python stdlib and `ssh-keygen` alone; a hybrid-signed bundle verifies on OpenSSH 10.6 or later and reports its signer as not checked, never as tampered, on older versions; every Ed25519 bundle ever signed still verifies on every supported OpenSSH.
 
 **Out of scope:** Sigstore. Its keyless flow is being replaced upstream (v1.7.0).
 
@@ -215,6 +215,6 @@ Not a release, but it decides whether a release reaches anyone.
 
 - **SemVer.** Patch = fixes, minor = additive features, major = workflow/config breaking changes.
 - **Bundle format:** versioned independently inside the `.rpack`; changes are additive and the verifier accepts all historical formats, forever (Principle 1). The on-disk serialization (member order, indentation, newline convention) is not part of the format — verifiers re-canonicalize — so no consumer, including ForgeProof's own detection rules, may rely on it beyond the spec's emission profile. One media type (`application/vnd.forgeproof.rpack+json`) names every format revision whose `format` member is `forgeproof-rpack`; `format` and `version` are the in-band identity, and the media type is never embedded in the bundle.
-- **Signature algorithms:** additive, like the format (Principle 5). A bundle's public key type names its algorithm; the verifier accepts every key type any release emitted, forever. A new key type may need a newer `ssh-keygen` to verify the bundles that use it, never the bundles that do not.
+- **Signature algorithms:** additive, like the format (Principle 5). Each signature's key type names its algorithm; the verifier accepts every key type any release emitted, forever. A new key type may need a newer `ssh-keygen` to check the signatures that use it, never the ones that do not.
 - **Command renames** (as in v1.1.0) ship with doc updates and a migration note; old invocations are removed, not aliased, to keep the surface small.
 - **Support:** latest minor release receives fixes; verification of old bundles is supported unconditionally.
