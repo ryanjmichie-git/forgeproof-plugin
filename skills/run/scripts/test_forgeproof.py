@@ -6838,3 +6838,95 @@ class TestVerifySshKeygenCapability:
         report = cli("verify", "--rpack", rpack, "--format", "markdown").stdout
         assert report.splitlines()[0] == _MD_FAILED
         assert "TAMPER" not in report
+
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: a key comment outside the ANSI code page
+# (PLAN_v1.4.1.md Step 0b, Ryan's decision I)
+# ---------------------------------------------------------------------------
+
+# user@host in Cyrillic and Devanagari: no Windows ANSI code page encodes
+# both (the East Asian ones have Cyrillic and CJK; none has Devanagari).
+_NON_LATIN_COMMENT = ("\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442"
+                      "\u0435\u043b\u044c@\u0939\u094b\u0938\u094d\u091f")
+
+
+def _test_key_with_comment(comment: str) -> str:
+    """The test key's public half, carrying `comment` in place of its own."""
+    return " ".join([*_test_signing_key()[1].split(" ")[:2], comment])
+
+
+class TestKeyCommentOutsideAnsiCodePage:
+    """The comment of `public_key` is free text (ssh-keygen's default is
+    user@host) and is part of what the bundle signs. v1.4.0 wrote the
+    allowed-signers file through the locale codec, so on Windows a genuine
+    bundle whose comment the ANSI code page cannot encode ended verify in a
+    UnicodeEncodeError traceback. The file is written as UTF-8."""
+
+    def test_genuine_bundle_with_non_latin_key_comment_verifies(
+            self, tmp_path, monkeypatch, capsys):
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        monkeypatch.chdir(proj)
+        bundle = json.loads(rpack.read_text(encoding="utf-8"))
+        for key in ("root_digest", "signature"):
+            del bundle[key]
+        bundle["public_key"] = _test_key_with_comment(_NON_LATIN_COMMENT)
+        bundle["root_digest"] = fp.sha256_hex(fp.canonical_json(bundle))
+        bundle["signature"] = fp.sign_ed25519(
+            bundle["root_digest"], _test_signing_key()[0])
+        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [0, 0, 0, 0]
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                True, [], [])
+            assert [c["status"] for c in output["checks"]
+                    if c["name"] == "signature"] == ["ok"]
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == "## \u2705 VERIFIED"
+
+        # The same through the real command line, in the three forms.
+        for form in ([], ["--strict"], ["--format", "markdown"]):
+            r = subprocess.run(
+                [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+                 ".forgeproof/issue-1.rpack", *form], cwd=proj,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", timeout=60)
+            assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
+            if form == ["--format", "markdown"]:
+                assert r.stdout.splitlines()[0] == "## \u2705 VERIFIED"
+            else:
+                assert json.loads(r.stdout)["verified"] is True
+
+    def test_allowed_signers_file_is_utf8_whatever_the_locale_codec(
+            self, monkeypatch):
+        """Every write_text() that names no encoding is made to encode with
+        cp1252, as it does on a Windows machine with that ANSI code page. So
+        this fails on every platform if the allowed-signers write names no
+        encoding, and the bytes ssh-keygen is handed are pinned."""
+        _skip_without_sshkeygen()
+        with pytest.raises(UnicodeEncodeError):
+            _NON_LATIN_COMMENT.encode("cp1252")
+        public_key = _test_key_with_comment(_NON_LATIN_COMMENT)
+        signature = fp.sign_ed25519("0" * 64, _test_signing_key()[0])
+
+        real_write = Path.write_text
+
+        def write_text(self, data, encoding=None, *args, **kwargs):
+            return real_write(self, data, encoding or "cp1252", *args, **kwargs)
+        monkeypatch.setattr(Path, "write_text", write_text)
+
+        real_run = fp.run
+        handed = []
+
+        def run(cmd, **kwargs):
+            handed.append(Path(cmd[cmd.index("-f") + 1]).read_bytes())
+            return real_run(cmd, **kwargs)
+        monkeypatch.setattr(fp, "run", run)
+
+        assert fp.verify_signature("0" * 64, signature, public_key) is True
+        assert [raw.splitlines() for raw in handed] == [
+            [f"forgeproof {public_key}".encode("utf-8")]]

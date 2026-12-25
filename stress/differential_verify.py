@@ -114,6 +114,11 @@ NO_SSH_KEYGEN = "Signature not checked: ssh-keygen not found (OpenSSH 8.1+ requi
 MD_INCOMPLETE = "## \u26a0\ufe0f VERIFIED (incomplete \u2014 evidence missing)"
 MD_STRICT_FAILED = ("**FAILED under --strict:** required evidence is missing, "
                     "so this verification does not pass.")
+MD_VERIFIED = "## \u2705 VERIFIED"
+# user@host in Cyrillic and Devanagari: no Windows ANSI code page encodes
+# both (the East Asian ones have Cyrillic and CJK; none has Devanagari).
+KEY_COMMENT = ("\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c"
+               "@\u0939\u094b\u0938\u094d\u091f")
 
 SECRET = b"outside the project root\n"
 DIRECTORY = object()
@@ -347,6 +352,27 @@ def expect_chain_outside() -> Expectation:
     return check
 
 
+def expect_verified() -> Expectation:
+    """X17: a genuine bundle, verified in every mode."""
+    def check(fmt: str, strict: bool, rc: int, out: str, err: str) -> list[str]:
+        problems = _clean_exit(rc, 0, err)
+        if fmt == "json":
+            v = _verdict(problems, out)
+            if v is not None:
+                _eq(problems, "verified", v.get("verified"), True)
+                _eq(problems, "errors", v.get("errors"), [])
+                _eq(problems, "warnings", v.get("warnings"), [])
+                _eq(problems, "artifacts checked/missing/tampered",
+                    [v.get(k) for k in LEGACY_KEYS[4:]], [1, 0, 0])
+                _eq(problems, "complete", v.get("complete"), True)
+                _eq(problems, "signature check",
+                    _check(v, "signature").get("status"), "ok")
+        else:
+            _eq(problems, "markdown heading", out.split("\n", 1)[0], MD_VERIFIED)
+        return problems
+    return check
+
+
 def expect_die(fragment: str) -> Expectation:
     """Appendix D, unreadable document: a message, exit 1, no stdout."""
     def check(fmt: str, strict: bool, rc: int, out: str, err: str) -> list[str]:
@@ -477,6 +503,7 @@ class Corpus:
         self.evidence_and_tamper()
         self.outside_artifacts()
         self.outside_chain()
+        self.key_comment()
         self.gate_bom()
         self.crash_rows()
 
@@ -919,6 +946,33 @@ class Corpus:
         else:
             self.skip(present)
             self.skip(absent)
+
+    def key_comment(self) -> None:
+        # The comment of public_key is free text inside what the bundle signs
+        # (ssh-keygen's default is user@host). v1.4.0 wrote it to the
+        # allowed-signers file through the locale codec. Where that codec
+        # cannot encode it (Windows with an ANSI code page; a POSIX locale
+        # that is not UTF-8) a genuine bundle died of UnicodeEncodeError,
+        # exit 1; it now verifies (Step 0b, Ryan's decision I). Where the
+        # codec can encode it (a UTF-8 locale; on Windows code page 65001 or
+        # Python's UTF-8 mode) v1.4.0 verified it too, and the case is
+        # genuine. The engines inherit this process's environment but not
+        # its -X options, so a child is asked.
+        codec = tool([sys.executable, "-c", "import locale; "
+                      "print(locale.getpreferredencoding(False))"]).strip()
+        try:
+            KEY_COMMENT.encode(codec)
+        except UnicodeEncodeError:
+            name = f"X17 key comment the locale codec ({codec}) cannot encode"
+            expect = expect_verified()
+        else:
+            name = f"key comment in Cyrillic and Devanagari (locale codec {codec})"
+            expect = None
+        plain, self.public_key = self.public_key, " ".join(
+            [*self.public_key.split(" ")[:2], KEY_COMMENT])
+        proj = self.template("x-key-comment")
+        self.public_key = plain
+        self.verify(name, TEMPLATE_L1, proj, expect=expect)
 
     def gate_bom(self) -> None:
         proj = self.root / "gate-bom" / "proj"

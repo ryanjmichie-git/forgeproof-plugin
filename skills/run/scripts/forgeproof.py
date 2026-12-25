@@ -195,7 +195,7 @@ def verify_signature(message: str, signature: str, public_key: str,
         sig_path.write_text(signature)
         # Write allowed signers file (principal = "forgeproof")
         allowed_path = tmpdir / "allowed_signers"
-        allowed_path.write_text(f"forgeproof {public_key}\n")
+        allowed_path.write_text(f"forgeproof {public_key}\n", encoding="utf-8")
 
         result = run([
             "ssh-keygen", "-Y", "verify",

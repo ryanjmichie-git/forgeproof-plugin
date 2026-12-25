@@ -13,7 +13,9 @@ input they should not trust.
 No legitimate bundle changes verdict in default mode: a genuine bundle whose
 files are unmodified gets the same `verified` and the same exit code as under
 v1.4.0, and the four frozen fixtures (v1.0.1, v1.1.0, v1.2.2, v1.3.0 engines)
-still verify with zero errors and zero warnings, strict mode included. Some
+still verify with zero errors and zero warnings, strict mode included. One
+case goes the other way: on Windows, a genuine bundle on which v1.4.0 ended
+in a traceback now verifies (the key-comment item under Fixed). Some
 genuine bundles are *reported* differently, and under `--strict` they now
 fail. They are listed under Compatibility; read that section before
 upgrading a strict CI check. **forgeproof-verify will re-vendor this verifier
@@ -160,6 +162,22 @@ which has none of these fixes.
   as no artifacts. Every other `artifacts` value that is not an array, and
   every `evaluation` value that is not an object (`5`, `0`, `true`, `null`,
   `"abc"`), went from a traceback to `Bundle malformed`.
+- **On Windows, `verify` no longer crashes on a genuine bundle whose key
+  comment the ANSI code page cannot encode.** The comment of `public_key` is
+  free text inside what the bundle signs (`ssh-keygen` writes `user@host` by
+  default), and `verify` wrote it to its temporary allowed-signers file in
+  the system's ANSI code page. With a comment that code page cannot encode,
+  such as a non-Latin `user@host` under code page 1252, v1.4.0 ended in a
+  `UnicodeEncodeError` traceback: exit 1 and nothing on standard output, in
+  JSON, `--strict`, and markdown alike. The file is now written as UTF-8,
+  and the bundle verifies (exit 0). This is a deliberate change of exit code
+  on a genuine bundle, from 1 to 0. It applies wherever the system's
+  encoding cannot encode the comment: in practice Windows, and also a POSIX
+  locale that is not UTF-8 (seen on Linux with an ASCII locale and Python's
+  UTF-8 mode switched off). Where the encoding can encode the comment,
+  v1.4.0 already verified the bundle and the output is byte-identical; that
+  was run on Linux under WSL with a UTF-8 locale and on Windows with
+  Python's UTF-8 mode, and not on macOS.
 - **The JSON Schema's patterns mean the same under Python's `re` as under
   ECMA-262.** In the five patterns `$` became `(?![\s\S])`, and the `.` in
   the `public_key` comment became `[^\n\r\u2028\u2029]`. Under ECMA-262 the
@@ -280,9 +298,10 @@ which has none of these fixes.
   a traceback, as in v1.4.0: a chain file that exists but cannot be opened;
   a lone surrogate in a member the markdown report prints, or in
   `public_key`, `signature`, or `root_digest`; on Windows a character
-  outside the ANSI code page in those three members, which includes a key
-  comment such as a non-Latin `user@host` and so makes a *genuine* bundle
-  crash there; on POSIX a path component over 255 bytes or an over-long
+  outside the ANSI code page in `signature` or `root_digest` (run under
+  code page 1252; no bundle ForgeProof wrote has one, both members being
+  ASCII, and the key comment, which a genuine bundle can carry, is fixed
+  above); on POSIX a path component over 255 bytes or an over-long
   issue number. `verify` also still ends in a traceback when a file named
   `ssh-keygen` on `PATH` cannot be started (preflight reports that case).
 - On Windows the probe's 10-second limit is not a hard bound if
