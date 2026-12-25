@@ -5076,6 +5076,26 @@ class TestFormatIdentity:
                     offenders.append(f"{path.relative_to(PLUGIN_ROOT)}: {hits}")
         assert offenders == []
 
+    def test_docs_never_describe_unconfined_verify(self):
+        """From v1.4.1 verify confines recorded paths and the engine needs
+        OpenSSH 8.1: no shipped description may say otherwise. PRIVACY.md's
+        Changes table is history (its 1.4.0 row quotes the old behaviour)
+        and is not searched."""
+        policy, heading, history = (PLUGIN_ROOT / "PRIVACY.md").read_text(
+            encoding="utf-8").partition("\n## Changes\n")
+        assert heading and "| 1.4.0 |" in history
+        docs = {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+                for rel in (self.SPEC_PATH, "docs/media-type.md", "README.md",
+                            "skills/verify/SKILL.md")}
+        docs["PRIVACY.md"] = policy
+        offenders = []
+        for rel, text in docs.items():
+            flat = " ".join(text.lower().split())
+            offenders += [f"{rel}: {phrase}" for phrase in (
+                "as given", "not confined", "does not confine", "8.0+")
+                if phrase in flat]
+        assert offenders == []
+
     def test_attestation_wrapper_tolerance_matches_spec(
             self, tmp_path, monkeypatch, capsys):
         """The spec's "What binds a verifier": a verifier MUST NOT reject a

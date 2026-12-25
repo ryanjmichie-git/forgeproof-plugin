@@ -2,6 +2,268 @@
 
 All notable changes to ForgeProof are documented in this file.
 
+## [1.4.1] - Unreleased
+
+"Verify hardening." A security patch to the verifier, in the line of v1.2.1
+and v1.2.2. **No bundle byte and no format change**: the format stays at
+1.1.0, and the code that writes, canonicalizes, and signs a bundle is
+untouched. What changes is what `verify`, the PR gate, and preflight do with
+input they should not trust.
+
+No legitimate bundle changes verdict in default mode: a genuine bundle whose
+files are unmodified gets the same `verified` and the same exit code as under
+v1.4.0, and the four frozen fixtures (v1.0.1, v1.1.0, v1.2.2, v1.3.0 engines)
+still verify with zero errors and zero warnings, strict mode included. Some
+genuine bundles are *reported* differently, and under `--strict` they now
+fail. They are listed under Compatibility; read that section before
+upgrading a strict CI check. **forgeproof-verify will re-vendor this verifier
+as v1.1.1.** Until it does, the Action (v1.1.0) runs the v1.3.0 verifier,
+which has none of these fixes.
+
+### Security
+
+- **`verify` no longer reads recorded paths outside the project.** Through
+  v1.4.0, `verify` opened whatever path a bundle named: an artifact path that
+  was absolute, that climbed with `..`, or that (on Windows) named a network
+  share, and a chain file whose name is built from `issue.number`. Verifying
+  a bundle from an untrusted source therefore disclosed, through the verdict,
+  whether a file outside the project exists, whether it is a regular file,
+  and whether it matches a digest the bundle's author chose; for the chain
+  file the verdict also echoed parts of the content (the block count, each
+  block's index, action and timestamp, and the recorded commit). The
+  companion Action verifies bundles that pull requests supply. Now a recorded
+  path is judged twice before anything is read. First by spelling, with no
+  file-system access: its normalized absolute form has to lie inside the
+  project root (as the root is spelled, or as it resolves), and a path that
+  fails this for the project root and for the working directory is passed to
+  no file-system call. Then by location: each symbolic link or Windows
+  junction on the way is read as a link before it is followed, a link whose
+  target lies outside is not followed, and the resolved location has to lie
+  inside the resolved root. An outside artifact is counted in
+  `artifacts_missing` and reported as `Artifact path outside the project
+  root, not checked: <path>`; an outside chain file as `Chain file path
+  outside the project root, not checked. Cannot verify chain integrity.`,
+  with no chain length, timestamps, commit, or timeline in the output. Each
+  is a warning by default and a `[strict] ` error under `--strict`, neither
+  is tamper-class, and `complete` is `false`. The output is identical
+  whether the outside path holds a matching file, a different file, a
+  directory, or nothing. No JSON key and no `checks` row was added.
+- **Three rules are stricter than a plain "inside the root" test.** On POSIX
+  a path that climbs above its root with `..` is outside even when the rest
+  of it leads back in (otherwise the verdict would depend on whether a
+  directory the bundle names exists). The chain file's `.forgeproof/`
+  directory has to lie inside its root itself, so a `.forgeproof` that is a
+  link out of the project no longer leads the verifier to another project's
+  chain. On Windows, device names (`nul`, `con`, and their family) and
+  `\\?\` spellings are outside.
+- **What "not checked" costs.** Once a recorded path is refused as outside,
+  default mode no longer reports tampering of the file behind it: where
+  v1.4.0 printed `Artifact tampered` or `Artifact is not a file` (exit 1),
+  v1.4.1 prints the "not checked" warning (exit 0, `complete: false`).
+  `--strict` fails on the path itself. A plainly spelled in-project path
+  keeps its tamper verdict.
+- **The working-directory lookup stays, and it is a residual exposure.** A
+  recorded path that is not found in the project root is still looked up
+  inside the directory `verify` runs from (the layout older than v1.2.0),
+  and so is the chain file, in every layout and with `--project-root` as
+  well. A bundle from an untrusted source, verified from a directory that
+  holds other files, can therefore still learn whether a file *under that
+  directory* exists and matches a digest. Keeping the bundle in
+  `.forgeproof/` does not prevent this. Running `verify` from the project
+  being verified, or from an empty directory, does. The companion Action
+  runs `verify` from the job's workspace, which is the checkout. Where
+  v1.4.0 had no bound, the bound is now a directory the user chose.
+
+### Fixed
+
+- **A missing or too-old `ssh-keygen` is no longer reported as tampering.**
+  With an `ssh-keygen` that has no `-Y` (before OpenSSH 8.1), v1.4.0 printed
+  `Ed25519 signature verification FAILED`, and the markdown report read
+  TAMPER DETECTED on a genuine bundle; with none on `PATH` it died with a
+  traceback. `verify` now prints `Signature not checked: this ssh-keygen
+  does not support -Y verify (OpenSSH 8.1+ required)` or `Signature not
+  checked: ssh-keygen not found (OpenSSH 8.1+ required)`. Verification still
+  fails (exit 1), the other checks still run, and neither message is
+  tamper-class. To tell "too old" from "rejected", `verify` asks
+  `ssh-keygen` to verify a built-in known-good signature, and only after a
+  signature check has failed: a genuine bundle on a working toolchain
+  starts no extra process.
+  Only a probe that ran and was refused changes the message; if it stalls or
+  cannot be started, the `signature verification FAILED` verdict stands. On
+  a machine without `-Y`, a forged signature and a genuine one read the
+  same, "not checked", because nothing was checked; the root digest, chain,
+  artifact, and attestation checks still report what they find.
+- **Preflight checks the OpenSSH 8.1 floor.** It used to look for
+  `ssh-keygen` on `PATH` and nothing more, and the engine's own strings said
+  "8.0+". The v1.4.0 entry below said those strings would wait for v1.5.0;
+  this release fixes them early. Preflight now runs one known-answer
+  `ssh-keygen -Y verify` (message on stdin through a pipe, a 10-second
+  timeout, no key generated), and its `ssh-keygen` entry carries an additive
+  `detail`: `ssh-keygen -Y verify works`, `ssh-keygen not found`,
+  ``ssh-keygen found but `-Y verify` failed; ForgeProof needs OpenSSH 8.1 or
+  later``, `ssh-keygen -Y verify did not finish within 10 seconds`, or
+  `ssh-keygen could not be started`. The install hint reads `Install OpenSSH
+  8.1+ (included on macOS/Linux; on Windows, run Windows Update or install
+  Git for Windows)`.
+- **The PR gate reads a UTF-8 byte-order mark the way `verify` does.** A
+  valid bundle behind a byte-order mark verified but was blocked by the
+  gate. The gate now allows it; a byte-order mark followed by garbage is
+  still blocked.
+- **An error message or a verdict where v1.4.0 printed a traceback**, for
+  these inputs, each still exit 1:
+  - a bundle file that is not UTF-8 (UTF-16, UTF-32, a stray byte, a legacy
+    code page): `bundle is not UTF-8 text (<path>): <reason>` on standard
+    error, nothing on standard output;
+  - `version` that is an array or object: `Bundle malformed: version is an
+    array or object`;
+  - `artifacts` that is not an array, an entry that is not an object, an
+    entry whose `path` is absent or not a string, and an entry with no
+    `sha256` whose file is present: `Bundle malformed: artifacts is not an
+    array`, `… artifact entry <i> is not an object`, `… has no string path`,
+    `… has no sha256`;
+  - `evaluation` that is not an object, and `uncovered_requirements` such as
+    `[1]`: `Bundle malformed: evaluation is not an object`, `…
+    evaluation.uncovered_requirements is not a list of strings`;
+  - a chain file whose bytes are not decodable text: the existing `Chain
+    hash mismatch: chain file has been modified since bundle was signed`.
+
+  `Bundle malformed` is not tamper-class: the document was signed in that
+  shape, and on its own it reads VERIFICATION FAILED. On a bundle with an
+  attestation, a malformed `artifacts` that no longer equals the signed
+  subjects also fails the subject check (`Attestation subjects do not match
+  the bundle's artifacts`), and then the report reads TAMPER DETECTED. An
+  entry that is not an object is left out of that comparison, so on its own
+  it does not have this effect. Scalars keep
+  v1.4.0's behaviour: `"version": 5` is one warning, and `"artifacts": {}`
+  is read as no artifacts.
+- **The JSON Schema's patterns mean the same under Python's `re` as under
+  ECMA-262.** In the five patterns `$` became `(?![\s\S])`, and the `.` in
+  the `public_key` comment became `[^\n\r\u2028\u2029]`. Under ECMA-262 the
+  accepted language is unchanged. A Python consumer of the schema now
+  rejects what an ECMA-262 validator always rejected: a trailing LF on
+  `version`, `public_key`, `signature`, the sha256 members, and the DSSE
+  `payload`, and a CR, U+2028, or U+2029 in the `public_key` comment. The
+  schema's `$id` moved to the v1.4.1 tag URL, which resolves once that tag
+  exists; the v1.4.0 schema stays available, unchanged, at its own tag URL.
+  **Open for the maintainer's decision, not settled:** `(?![\s\S])` is a
+  look-ahead. It is valid ECMA-262, the dialect JSON Schema names, and it
+  works in Python, but a regular-expression engine without look-around
+  cannot compile it. That was confirmed for the Rust `regex` engine (through
+  ripgrep: "look-around, including look-ahead and look-behind, is not
+  supported"), and Go's `regexp` has the same limit per its documentation
+  (not run). A validator built on such an engine that could load the v1.4.0
+  schema cannot load this one.
+
+### Added
+
+- **`stress/differential_verify.py`**, a harness that runs the v1.4.0 engine
+  (pinned by sha256) and the current engine over one corpus, in JSON and
+  markdown, lenient and strict. On the genuine cases it requires stdout,
+  stderr, and the exit code to be equal byte for byte; every other case has
+  to give the outcome a ledger names for it, and an unlisted difference
+  fails the run. Run locally before this entry was written: Windows, 96
+  cases (51 genuine, 45 ledger), 0 unlisted differences; Linux under WSL,
+  89 cases (48 genuine, 41 ledger), 0 unlisted differences. A
+  `verify-differential` CI job runs it on Ubuntu, macOS, and Windows. That
+  job has not run on a hosted runner yet, and the harness has not been run
+  on macOS at all.
+- A Node step in the `format-identity` CI job that compares the old and new
+  schema patterns as ECMA-262 regular expressions over a fixed corpus, and
+  six more invalid documents in the schema driver (11 in all). Not yet run
+  on a hosted runner either.
+- 77 tests (311 → 388): path confinement, the outside-path outcomes and
+  their independence from what is at the path, the malformed-input rows,
+  the gate's byte-order mark, the `ssh-keygen` capability checks in
+  preflight and `verify`, the schema's pattern forms, and a sweep that keeps
+  the shipped documents from describing the old path handling or the 8.0
+  floor.
+
+### Changed
+
+- The specification (`skills/run/references/rpack-format.md`) states what
+  the reference verifier does with recorded paths, with malformed members,
+  and without a usable `ssh-keygen`; "Missing chain files or artifacts
+  produce warnings, not errors" now says "(errors under `--strict`)"; the
+  version form reads "strings of ASCII decimal digits".
+- `docs/media-type.md`: the registration template's paragraph on recorded
+  paths describes the confined verifier and what remains, and its "Published
+  specification" names the v1.4.1 tag. Nothing has been submitted; the
+  ledger line is unchanged.
+- `PRIVACY.md`: the read-side exception stated in 1.4.0 is narrowed to the
+  working-directory lookup.
+- `README.md`: the install section leads with this repository's own
+  marketplace (Anthropic deprecated its community marketplace repository on
+  2026-12-08, and that listing stopped at v1.2.2); the hooks section says
+  what the in-session PR gate cannot see and names the required CI check as
+  the enforcement point; OpenSSH wording, troubleshooting entries, and a
+  Security Model bullet for the above.
+- `skills/verify/SKILL.md` explains the three new message families, so they
+  are not reported as tamper. `docs/branch-protection.md` gains guidance for
+  the strict outside-path failure.
+- `ROADMAP.md`: opens the v1.4.1 block; v1.5.0 is re-scoped to named SSH
+  signing keys and OpenSSH's hybrid post-quantum key type; the Sigstore tier
+  moves to v1.7.0.
+
+### Compatibility
+
+- **Genuine bundles that are reported differently.** In default mode each
+  still verifies (`verified: true`, exit 0) while its files are unmodified,
+  with the file reported as "outside the project root, not checked", one
+  warning, `artifacts_missing` +1, and `complete: false`. Under `--strict`
+  the exit code goes from 0 to 1, as it already does for any missing
+  evidence.
+  1. A v1.0.x bundle that recorded an absolute path into its original
+     checkout, verified from a different checkout on the same machine while
+     the original still exists. (v1.0.x recorded paths as the agent supplied
+     them; the producer has refused absolute and escaping paths since
+     v1.1.0.)
+  2. A bundle recorded on POSIX from a file whose name literally contains a
+     backslash climb (`..\x`), verified on Windows, where that name is a
+     climb.
+  3. A v1.0.x bundle that recorded an absolute path to a file inside the
+     project, spelled through an alias of a parent directory (a symbolic
+     link, a junction, or a Windows 8.3 short name), when the verifier's
+     root is spelled canonically. The opposite case, a root reached through
+     an alias with the canonical path recorded, is checked as before.
+
+  The same goes for a recorded path that meets one of the three stricter
+  rules above (on POSIX a climb above the root that returns, a `.forgeproof`
+  linked out of the project, a `\\?\` spelling) and for one that reaches its
+  file through an in-project link to a place outside. There is no flag that
+  restores the old behaviour.
+- **An input that crashed in v1.4.0 only because of what was at a path now
+  refused as outside** no longer exits 1 by default: it is "outside, not
+  checked" (exit 0, or 1 under `--strict`). Known members: an artifact entry
+  with an outside path, no `sha256`, and a file at that path; a chain file
+  reached through a climbing issue number whose bytes are undecodable.
+  Keeping exit 1 would make the verdict depend on what is at the outside
+  path. On Windows a device name as the recorded path (`nul`) goes from
+  `Artifact is not a file` (exit 1) to the same outcome.
+- The seven legacy keys of `verify`'s JSON keep their names, order, and
+  types; no key and no `checks` row is added. `hooks/hooks.json` is
+  byte-identical to v1.4.0. No new runtime dependency. Preflight is stricter
+  in one way: it fails on an `ssh-keygen` without `-Y`, which v1.4.0's
+  preflight passed, although signing needs `-Y sign`, also new in OpenSSH
+  8.1.
+
+### Known limits
+
+- **"Clean errors" covers the inputs listed above, not every input.** Still
+  a traceback, as in v1.4.0: a chain file that exists but cannot be opened;
+  a lone surrogate in a member the markdown report prints, or in
+  `public_key`, `signature`, or `root_digest`; on Windows a character
+  outside the ANSI code page in those three members, which includes a key
+  comment such as a non-Latin `user@host` and so makes a *genuine* bundle
+  crash there; on POSIX a path component over 255 bytes or an over-long
+  issue number. `verify` also still ends in a traceback when a file named
+  `ssh-keygen` on `PATH` cannot be started (preflight reports that case).
+- On Windows the probe's 10-second limit is not a hard bound if
+  `ssh-keygen.exe` is a launcher whose child keeps the output pipe open.
+- The checks on a recorded path and the read that follows are separate
+  steps. A process that rewrites the tree between them is outside what this
+  release guards against, which is a hostile document, not a hostile
+  machine.
+
 ## [1.4.0] - 2026-09-20
 
 "A name of its own." **No bundle byte changed**: the bundle format stays at

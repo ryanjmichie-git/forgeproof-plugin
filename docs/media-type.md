@@ -93,18 +93,34 @@ Security considerations:
    intended project root. The reference producer has refused to record
    such an artifact path, as the producing platform interprets it, since
    plugin version 1.1.0; documents from earlier versions may carry one.
-   At the time of this registration the reference verifier does not
-   confine them: it resolves each as given (on Windows a recorded
+   From plugin version 1.4.1 the reference verifier reads a recorded
+   file only inside the project root or, when it is not found there,
+   inside the directory the verifier runs from. A path whose spelling
+   leaves both, whether absolute, climbing with "..", or naming another
+   drive or a network share, is passed to no file-system call. A
+   symbolic link (on Windows, a junction as well) inside one of the two
+   directories is read as a link before it is followed, and is not
+   followed when its target lies outside. Such a path is reported as not
+   checked, with a verdict that is the same whether or not a file exists
+   there, and the file behind it is not read: in the verifier's default
+   mode tampering of that file is then not reported, and in its strict
+   mode the path fails verification. What remains is the second
+   directory: a document from an untrusted source, verified from a
+   directory that holds other files, can name a file under that
+   directory, and the verdict then discloses what the end of this
+   paragraph lists; verifying from the project itself, or from an empty
+   directory, avoids this. Earlier versions of the reference verifier
+   place no such limit on these paths (on Windows a recorded
    network-share path is opened like any other path), so verifying a
-   document from an untrusted source can make it open a file outside the
-   project and disclose, through its verdict, whether a file exists
-   there, whether an artifact path names a regular file, whether the
-   file matches the digest recorded for it, and, for the chain file,
-   whether it parses as JSON and, when it parses as an array of objects,
-   its element count, the values of the members "index", "action" and
-   "timestamp" of those objects, and the "commit_sha" in the "data"
-   object of the last element whose "action" is "finalize", all of which
-   the verdict echoes.
+   document from an untrusted source with one of them can make it open a
+   file outside the project. What such a read discloses, through the
+   verdict: whether a file exists there, whether an artifact path names
+   a regular file, whether the file matches the digest recorded for it,
+   and, for the chain file, whether it parses as JSON and, when it
+   parses as an array of objects, its element count, the values of the
+   members "index", "action" and "timestamp" of those objects, and the
+   "commit_sha" in the "data" object of the last element whose "action"
+   is "finalize", all of which the verdict echoes.
 
    The embedded attestation (format version 1.1.0 and later) is an
    in-toto Statement inside a DSSE envelope inside a Sigstore-style
@@ -151,7 +167,7 @@ Interoperability considerations:
 
 Published specification:
    ForgeProof .rpack Bundle Format,
-   https://github.com/ryanjmichie-git/forgeproof-plugin/blob/v1.4.0/skills/run/references/rpack-format.md
+   https://github.com/ryanjmichie-git/forgeproof-plugin/blob/v1.4.1/skills/run/references/rpack-format.md
    (latest revision: the same path on the "main" branch).
 
 Applications that use this media type:
