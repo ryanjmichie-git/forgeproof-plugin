@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1814,6 +1815,148 @@ def resolve_verify_anchor(rpack_path: Path, project_root: str | None) -> Path:
     return parent
 
 
+def _plain_spelling(path: str) -> str:
+    """On Windows, `\\\\?\\C:\\x` as `C:\\x` and `\\\\?\\UNC\\host\\share`
+    (in any case) as `\\\\host\\share`. Any other path is returned as it is,
+    including a `\\\\?\\` path that names neither a drive nor a share."""
+    if os.name == "nt" and path.startswith("\\\\?\\"):
+        rest = path[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if rest[:1].isascii() and rest[:1].isalpha() and rest[1:3] == ":\\":
+            return rest
+    return path
+
+
+def _ascii_fold(path: str) -> str:
+    """On Windows, `path` with ASCII letters in lower case and nothing else
+    changed. os.path.normcase folds more than the filesystem does, so a
+    directory whose name only looks like the root's could pass for it."""
+    if os.name != "nt":
+        return path
+    return path.translate({upper: upper + 32 for upper in range(65, 91)})
+
+
+def _is_link(path: str) -> bool:
+    """A symbolic link or, on Windows, a junction: os.readlink reads both
+    without opening what they name."""
+    if os.path.islink(path):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, ValueError):
+        return False
+
+
+def _root_forms(root: Path) -> "tuple[str, ...]":
+    """The spellings of a confinement root: as given, resolved, and resolved
+    with only ASCII case folded. Each ends with a separator, so a drive root
+    and a share root contain their children like any other directory.
+
+    The root is the verifier's own choice (the anchor or the working
+    directory), so resolving it is safe. It is done once per root. A root
+    that cannot be named (a relative one when the working directory is gone)
+    has no forms, and nothing is inside it."""
+    try:
+        lexical = os.path.normcase(os.path.abspath(root))
+    except OSError:
+        return ()
+    try:
+        resolved = _plain_spelling(os.path.realpath(root))
+    except (OSError, ValueError):
+        resolved = lexical
+    return tuple(form.rstrip(os.sep) + os.sep for form in (
+        lexical, os.path.normcase(resolved), _ascii_fold(resolved)))
+
+
+def _confined(roots: "tuple[str, ...]", candidate: Path,
+              recorded: Path) -> "bool | None":
+    """Whether verify may open `candidate`: a root as the verifier spelled
+    it, joined with `recorded`, the part that comes from the bundle.
+
+    True: it lies inside the root. False: it leaves the root. None: no
+    filesystem can represent it (an embedded NUL); every lookup of such a
+    path already fails.
+
+    Three steps, in this order. (1) Spelling, with no filesystem access: the
+    normalized absolute path must lie inside the root as given or as
+    resolved, so another drive, a UNC host, or a `..` climb is refused
+    untouched. (2) A walk over the path the system would open, from the root
+    down: each symbolic link or junction is read, never followed, and its
+    target must itself lie inside the root; on POSIX, where `..` is taken
+    from wherever the walk has arrived, a `..` at or above the root is
+    refused. Steps 1 and 2 ask nothing of any place outside the root. (3)
+    The resolved location of `candidate`, the same object the caller then
+    opens, must lie inside the resolved root, with only ASCII case folded.
+    Resolving looks at where the path leads, so this step can touch a place
+    outside the root (without reading it) when the first two let through a
+    path that leaves: a reparse point that is neither kind of link, or a
+    name the lexical comparison folds and the filesystem does not."""
+    def at(path: str) -> str:
+        return path.rstrip(os.sep) + os.sep
+
+    def inside(path: str) -> bool:
+        return at(os.path.normcase(path)).startswith(roots[:2])
+
+    try:
+        if not roots or not inside(os.path.abspath(candidate)):
+            return False
+        # Windows collapses `..` as text before it opens a path, so the
+        # collapsed spelling is the path opened. POSIX does not.
+        if os.name == "nt":
+            pending = os.path.abspath(candidate)
+        else:
+            pending = os.path.join(roots[0], recorded)
+        hops = 0
+        while True:
+            # Components are joined with the separator and nothing else:
+            # os.path.join would take `d:s` for a path on another drive.
+            drive, tail = os.path.splitdrive(pending)
+            current = drive + os.sep
+            # Components below the root so far; None until it is reached.
+            below = 0 if at(os.path.normcase(current)) in roots[:2] else None
+            parts = [p for p in tail.split(os.sep) if p and p != os.curdir]
+            for i, part in enumerate(parts):
+                if part == os.pardir:
+                    if not below:
+                        return False
+                    current = os.path.dirname(current)
+                    below -= 1
+                    continue
+                parent = current
+                current = at(parent) + part
+                if below is None:
+                    if at(os.path.normcase(current)) in roots[:2]:
+                        below = 0
+                    continue
+                below += 1
+                if not _is_link(current):
+                    continue
+                hops += 1
+                if hops > 40:
+                    return False
+                target = _plain_spelling(os.readlink(current))
+                if os.name == "nt" and target.startswith("\\\\?\\"):
+                    return False
+                target = os.path.join(parent, target)
+                if not inside(os.path.normpath(target)):
+                    return False
+                pending = os.sep.join([target, *parts[i + 1:]])
+                if os.name == "nt":
+                    pending = os.path.abspath(pending)
+                break
+            else:
+                break
+        resolved = _ascii_fold(_plain_spelling(os.path.realpath(candidate)))
+        return at(resolved).startswith(roots[2])
+    except ValueError:
+        return None
+    except OSError:
+        return False
+
+
 def cmd_verify(args: argparse.Namespace) -> None:
     """Verify a .rpack bundle's integrity."""
     rpack_path = Path(args.rpack)
@@ -1928,9 +2071,31 @@ def cmd_verify(args: argparse.Namespace) -> None:
     # pre-v1.2.0 cwd-relative path so existing layouts are untouched.
     issue_field = bundle.get("issue")
     issue_num = str(issue_field.get("number", "")) if isinstance(issue_field, dict) else ""
+    chain_outside = False
+    anchor_roots = _root_forms(anchor)
+    cwd_roots = _root_forms(Path("."))
     if issue_num:
+        # The name is built from bundle content (issue.number), so each
+        # candidate is opened only inside its root's .forgeproof directory,
+        # and only if that directory (which may be a link) is itself inside
+        # the root. The directory is judged first: nothing resolves it before.
+        def chain_confined(roots: "tuple[str, ...]", base: Path,
+                           candidate: Path) -> bool:
+            return (_confined(roots, base / CHAIN_DIR, CHAIN_DIR) is not False
+                    and _confined(_root_forms(base / CHAIN_DIR), candidate,
+                                  chain_path(issue_num).relative_to(CHAIN_DIR))
+                    is not False)
         anchored_chain = anchor / chain_path(issue_num)
-        chain_file = anchored_chain if anchored_chain.is_file() else chain_path(issue_num)
+        anchored_ok = chain_confined(anchor_roots, anchor, anchored_chain)
+        if anchored_ok and anchored_chain.is_file():
+            chain_file = anchored_chain
+        elif chain_confined(cwd_roots, Path("."), chain_path(issue_num)):
+            chain_file = chain_path(issue_num)
+        elif anchored_ok:
+            chain_file = anchored_chain
+        else:
+            chain_file = None
+            chain_outside = True
     else:
         chain_file = None
     chain_found = bool(chain_file and chain_file.is_file())
@@ -1984,6 +2149,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
     else:
         missing_msg = (f"Chain file not found ({chain_file}). Cannot verify chain integrity. "
                        "This is normal if verifying a bundle from another repository.")
+        if chain_outside:
+            missing_msg = ("Chain file path outside the project root, not checked. "
+                           "Cannot verify chain integrity.")
         if strict:
             errors.append(STRICT_PREFIX + missing_msg)
             check("chain_hash", "fail", STRICT_PREFIX + missing_msg)
@@ -2004,9 +2172,30 @@ def cmd_verify(args: argparse.Namespace) -> None:
         # Deliberate asymmetry: the chain path uses is_file() with a cwd
         # fallback; exists() here makes a directory squatting at the anchored
         # path resolve to it and fail closed below as "not a file".
-        artifact_path = anchored_artifact if anchored_artifact.exists() else recorded_path
+        # Each candidate is opened only inside the root it resolves against;
+        # when both are inside, this is the pre-v1.4.1 lookup unchanged.
+        anchored_ok = _confined(anchor_roots, anchored_artifact,
+                                recorded_path) is not False
+        if anchored_ok and anchored_artifact.exists():
+            artifact_path = anchored_artifact
+        elif _confined(cwd_roots, recorded_path, recorded_path) is not False:
+            artifact_path = recorded_path
+        elif anchored_ok:
+            artifact_path = anchored_artifact
+        else:
+            artifact_path = None
         row_status = "checked"
-        if artifact_path.is_file():
+        if artifact_path is None:
+            # Not "not found": the verifier did not look.
+            outside_msg = ("Artifact path outside the project root, not checked: "
+                           f"{artifact['path']}")
+            if strict:
+                errors.append(STRICT_PREFIX + outside_msg)
+            else:
+                warnings.append(outside_msg)
+            artifacts_missing += 1
+            row_status = "outside"
+        elif artifact_path.is_file():
             try:
                 actual_hash = sha256_file(artifact_path)
             except OSError as e:

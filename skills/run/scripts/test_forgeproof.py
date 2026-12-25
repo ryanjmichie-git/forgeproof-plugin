@@ -6,6 +6,7 @@ Integration tests require ssh-keygen: python -m pytest test_forgeproof.py -m int
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import inspect
 import io
@@ -4926,50 +4927,942 @@ class TestFormatIdentity:
                 statuses = {c["name"]: c["status"] for c in output["checks"]}
                 assert statuses["attestation_signature"] == "ok", mutate.__name__
 
-    def test_verify_resolves_recorded_paths_as_given(
-            self, tmp_path, monkeypatch, capsys):
-        """Pins a DOCUMENTED LIMITATION of the reference verifier, not a
-        feature: verify confines neither the recorded artifact paths nor the
-        chain-file name it builds from issue.number to the project root, in
-        any mode (docs/media-type.md, security considerations — which is why
-        that text says SHOULD and says what the verifier does). When verify
-        is hardened, change this test and that text together."""
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: path confinement (PLAN_v1.4.1.md D1-D3)
+# ---------------------------------------------------------------------------
+
+_OUTSIDE_SECRET = b"outside the project root\n"
+_OUTSIDE_SHA256 = fp.sha256_hex(_OUTSIDE_SECRET.decode("ascii"))
+_A_DIRECTORY = object()
+# What can be at an outside path: a file whose digest matches the recorded
+# one, a file whose digest does not, nothing, a directory.
+_OUTSIDE_STATES = (_OUTSIDE_SECRET, b"other bytes\n", None, _A_DIRECTORY)
+_PROBE_HOST = "forgeproof-probe.invalid"
+
+
+def _place(path: Path, state) -> None:
+    """Put a file with the given bytes, a directory, or nothing at `path`."""
+    if path.is_dir():
+        path.rmdir()
+    else:
+        path.unlink(missing_ok=True)
+    if state is _A_DIRECTORY:
+        path.mkdir()
+    elif state is not None:
+        path.write_bytes(state)
+
+
+def _resign(rpack: Path, mutate) -> None:
+    """Change a deployed bundle and sign it again with the test key."""
+    bundle = json.loads(rpack.read_text(encoding="utf-8"))
+    mutate(bundle)
+    _sign_bundle(bundle)
+    rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+
+def _record_one_artifact(rpack: Path, recorded: str) -> None:
+    _resign(rpack, lambda b: b.update(artifacts=[{
+        "path": recorded, "operation": "modify", "sha256": _OUTSIDE_SHA256}]))
+
+
+def _verify_four_modes(argv: list[str], capsys) -> list[tuple[int, str, str]]:
+    """(exit code, stdout, stderr) of cmd_verify in json lenient, json
+    strict, markdown lenient, markdown strict: everything a caller can see."""
+    results = []
+    for fmt in ("json", "markdown"):
+        for strict in ([], ["--strict"]):
+            args = fp.build_parser().parse_args(
+                ["verify", *argv, "--format", fmt, *strict])
+            with pytest.raises(SystemExit) as exc_info:
+                fp.cmd_verify(args)
+            captured = capsys.readouterr()
+            results.append((exc_info.value.code, captured.out, captured.err))
+    return results
+
+
+def _watch_filesystem(monkeypatch, forbidden: str = "") -> list[tuple[str, str]]:
+    """Wrap every entry point through which the engine could reach the
+    filesystem. Each call is recorded as (entry point, path as text); a call
+    whose path contains `forbidden` fails the test before anything is
+    touched."""
+    seen: list[tuple[str, str]] = []
+
+    def watch(owner, name: str) -> None:
+        real = getattr(owner, name)
+
+        def watched(path, *args, **kwargs):
+            spelled = str(path)
+            if forbidden and forbidden in spelled:
+                pytest.fail(f"{name}() was handed {spelled!r}")
+            seen.append((name, spelled))
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(owner, name, watched)
+
+    # os.path.islink is watched in its own right: on Windows from Python
+    # 3.12 it is a builtin that never calls os.lstat.
+    for owner, name in ((os, "stat"), (os, "lstat"), (os, "readlink"),
+                        (os.path, "islink"), (os.path, "realpath"),
+                        (Path, "exists"),
+                        (Path, "is_file"), (builtins, "open"), (io, "open")):
+        watch(owner, name)
+    return seen
+
+
+def _reaching(seen: list[tuple[str, str]], outside: Path) -> list[tuple[str, str]]:
+    """The watched calls that looked at something under `outside`, however
+    their path was spelled. lstat, islink and readlink do not follow their
+    last component, so they are placed by the directory they were made in.
+    Call this after the watch is removed."""
+    base = os.path.normcase(os.path.realpath(outside))
+    hits = []
+    for name, spelled in seen:
+        if name in ("lstat", "islink", "readlink"):
+            where = os.path.join(os.path.realpath(os.path.dirname(spelled)),
+                                 os.path.basename(spelled))
+        else:
+            where = os.path.realpath(spelled)
+        where = os.path.normcase(where)
+        if where == base or where.startswith(base + os.sep):
+            hits.append((name, spelled))
+    return hits
+
+
+def _one_verdict_in_every_state(argv: list[str], where: Path, states,
+                                monkeypatch, capsys, untouched: "Path | None" = None,
+                                forbidden: str = "") -> list[tuple[int, str, str]]:
+    """Verify once per state of `where` (see _place) and return the verdict,
+    which must be the same every time: exit code, stdout and stderr, in the
+    four modes. With `untouched`, no watched call may have looked at anything
+    under that directory."""
+    verdicts = []
+    for state in states:
+        _place(where, state)
+        with monkeypatch.context() as patched:
+            seen = _watch_filesystem(patched, forbidden)
+            verdicts.append(_verify_four_modes(argv, capsys))
+        if untouched is not None:
+            assert _reaching(seen, untouched) == [], (argv, state)
+    assert all(v == verdicts[0] for v in verdicts), argv
+    return verdicts[0]
+
+
+def _symlink_or_skip(link: Path, target, directory: bool = False) -> None:
+    """Windows creates symbolic links only with a privilege most accounts
+    lack; everywhere else a failure is a real failure."""
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("symbolic links cannot be created on this Windows account")
+
+
+def _make_alias(link: Path, target: Path) -> None:
+    """Give the directory `target` a second name: a symbolic link on POSIX,
+    a junction (which needs no privilege) on Windows."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+class TestVerifyConfinement:
+    """verify opens a recorded artifact path, and the chain-file path it
+    builds from issue.number, only inside the directory that path resolves
+    against. A path that leaves it is reported as not checked, and the whole
+    verdict (stdout, stderr, exit code, in every mode) is the same whatever
+    is at the outside location."""
+
+    ARTIFACT_OUTSIDE = "Artifact path outside the project root, not checked: "
+    CHAIN_OUTSIDE = ("Chain file path outside the project root, not checked. "
+                     "Cannot verify chain integrity.")
+    MD_INCOMPLETE = "## \u26a0\ufe0f VERIFIED (incomplete \u2014 evidence missing)"
+    MD_STRICT_FAILED = "**FAILED under --strict:**"
+
+    def _assert_artifact_outside(self, verdicts, recorded: str) -> None:
+        msg = self.ARTIFACT_OUTSIDE + recorded
+        json_lenient, json_strict, md_lenient, md_strict = verdicts
+        assert [v[0] for v in verdicts] == [0, 1, 0, 1], recorded
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (lenient["verified"], lenient["errors"],
+                lenient["warnings"]) == (True, [], [msg])
+        assert (strict["verified"], strict["errors"],
+                strict["warnings"]) == (False, ["[strict] " + msg], [])
+        for output, status in ((lenient, "warn"), (strict, "fail")):
+            assert [output[k] for k in ("artifacts_checked", "artifacts_missing",
+                                        "artifacts_tampered")] == [0, 1, 0]
+            assert output["complete"] is False
+            row = next(c for c in output["checks"] if c["name"] == "artifacts")
+            assert (row["status"], row["detail"]) == (status, "1 missing, 0 checked")
+        for _, out, _ in (md_lenient, md_strict):
+            assert out.splitlines()[0] == self.MD_INCOMPLETE
+            rows = [ln for ln in out.splitlines() if ln.startswith("| `")]
+            assert len(rows) == 1 and rows[0].endswith("| outside |"), rows
+            assert "TAMPER" not in out
+        assert self.MD_STRICT_FAILED not in md_lenient[1]
+        assert self.MD_STRICT_FAILED in md_strict[1]
+
+    def _assert_chain_outside(self, verdicts) -> None:
+        json_lenient, json_strict, md_lenient, md_strict = verdicts
+        assert [v[0] for v in verdicts] == [0, 1, 0, 1]
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (lenient["verified"], lenient["errors"],
+                lenient["warnings"]) == (True, [], [self.CHAIN_OUTSIDE])
+        assert (strict["verified"], strict["errors"], strict["warnings"]) == (
+            False, ["[strict] " + self.CHAIN_OUTSIDE], [])
+        for output, status, detail in (
+                (lenient, "warn", self.CHAIN_OUTSIDE),
+                (strict, "fail", "[strict] " + self.CHAIN_OUTSIDE)):
+            checks = {c["name"]: c for c in output["checks"]}
+            assert (checks["chain_hash"]["status"],
+                    checks["chain_hash"]["detail"]) == (status, detail)
+            assert checks["chain_linkage"]["status"] == "skipped"
+            assert output["complete"] is False
+            assert [output["bundle"][k] for k in (
+                "chain_length", "first_timestamp", "last_timestamp",
+                "commit_sha")] == [None, None, None, None]
+            # The artifact is still checked: only the chain is refused.
+            assert output["artifacts_checked"] == 1
+        for _, out, _ in (md_lenient, md_strict):
+            assert out.splitlines()[0] == self.MD_INCOMPLETE
+            assert "### Provenance timeline" not in out
+            assert "Chain file not found" not in out
+            assert "TAMPER" not in out
+        for _, out, err in verdicts:
+            # Nothing of the outside chain is echoed (its finalize block
+            # carries this commit id).
+            assert "c" * 40 not in out + err
+
+    def test_verify_confines_recorded_paths(self, tmp_path, monkeypatch, capsys):
+        """Replaces test_verify_resolves_recorded_paths_as_given, which pinned
+        the unconfined behaviour of v1.4.0 and earlier. A recorded path that
+        leaves the project is never opened: it is one "not checked" warning
+        (an error under --strict), counted as missing, and the verdict is
+        byte-identical whether the outside target matches, mismatches, is
+        absent, or is a directory."""
         outside = tmp_path / "outside" / "secret.txt"
         outside.parent.mkdir()
-        outside.write_text("outside the project root\n", encoding="utf-8")
-        for i, recorded in enumerate((outside.as_posix(),
-                                      "../../outside/secret.txt")):
+        spellings = [outside.as_posix(), "../../outside/secret.txt"]
+        if os.name == "nt":
+            spellings += [str(outside), "..\\..\\outside\\secret.txt"]
+        bare = tmp_path / "bare" / "issue-1.rpack"
+        bare.parent.mkdir()
+        for i, recorded in enumerate(spellings):
             proj = tmp_path / str(i) / "proj"
             rpack = _deploy_v12_project(proj)
-            bundle = json.loads(rpack.read_text(encoding="utf-8"))
-            bundle["artifacts"] = [{"path": recorded, "operation": "modify",
-                                    "sha256": fp.sha256_file(outside)}]
-            _sign_bundle(bundle)
-            rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+            _record_one_artifact(rpack, recorded)
+            # A second copy outside any .forgeproof/, verified from the
+            # project: the anchor is the copy's directory, and the cwd
+            # fallback has its own root.
+            shutil.copyfile(rpack, bare)
             monkeypatch.chdir(proj)
-            for mode in ([], ["--strict"]):
-                code, out = _run_verify(["--rpack", str(rpack), *mode], capsys)
-                output = json.loads(out)
-                assert (code, output["errors"]) == (0, []), recorded
-                assert output["artifacts_checked"] == 1, recorded
-                assert output["artifacts_missing"] == 0, recorded
+            for argv in (["--rpack", str(rpack)], ["--rpack", str(bare)]):
+                self._assert_artifact_outside(_one_verdict_in_every_state(
+                    argv, outside, _OUTSIDE_STATES, monkeypatch, capsys,
+                    untouched=outside.parent), recorded)
+
+        if os.name == "nt":
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            drive = next(chr(65 + i) for i in range(25, 1, -1)
+                         if not mask >> i & 1)
+            for i, recorded in enumerate((f"{drive}:x",
+                                          f"{drive}:/forgeproof-test/x")):
+                proj = tmp_path / f"drive-{i}" / "proj"
+                rpack = _deploy_v12_project(proj)
+                _record_one_artifact(rpack, recorded)
+                monkeypatch.chdir(proj)
+                self._assert_artifact_outside(
+                    _verify_four_modes(["--rpack", str(rpack)], capsys), recorded)
 
         # The chain-file leg: the only chain file lives OUTSIDE the project,
-        # and a string issue.number steers the read to it. (POSIX resolves
+        # and a string issue.number steers the path to it. (POSIX resolves
         # "chain-1/.." only if that directory exists; Windows needs nothing.)
         proj = tmp_path / "chain" / "proj"
         rpack = _deploy_v12_project(proj)
         (proj / ".forgeproof" / "chain-1").mkdir()
-        shutil.move(str(proj / ".forgeproof" / "chain-1.json"),
-                    str(tmp_path / "outside" / "stolen.json"))
-        bundle = json.loads(rpack.read_text(encoding="utf-8"))
-        bundle["issue"]["number"] = "1/../../../../outside/stolen"
-        _sign_bundle(bundle)
-        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        stolen = tmp_path / "outside" / "stolen.json"
+        chain = proj / ".forgeproof" / "chain-1.json"
+        chain_bytes = chain.read_bytes()
+        chain.unlink()
+        _resign(rpack, lambda b: b["issue"].update(
+            number="1/../../../../outside/stolen"))
         monkeypatch.chdir(proj)
-        for mode in ([], ["--strict"]):
-            code, out = _run_verify(["--rpack", str(rpack), *mode], capsys)
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], stolen,
+            (chain_bytes, b"[]\n", None, _A_DIRECTORY), monkeypatch, capsys,
+            untouched=stolen.parent))
+
+        # The chain file's root is .forgeproof/, not the project: a number
+        # that leaves .forgeproof/ and lands in the project root is outside
+        # too, whatever is there.
+        _resign(rpack, lambda b: b["issue"].update(number="1/../../stolen"))
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], proj / "stolen.json",
+            (chain_bytes, b"[]\n", b"not a chain", None, _A_DIRECTORY),
+            monkeypatch, capsys, untouched=proj / "stolen.json"))
+
+    def test_confinement_preserves_genuine_paths(
+            self, tmp_path, monkeypatch, capsys):
+        """A path is judged by where it leads, not by how it is spelled:
+        every shape a genuine bundle can carry verifies as it did before, in
+        every layout (in .forgeproof/, cwd elsewhere, --project-root, and the
+        pre-v1.2.0 cwd fallback)."""
+        def green(argv: list[str], label: str) -> None:
+            for code, out, _ in _verify_four_modes(argv, capsys)[:2]:
+                output = json.loads(out)
+                assert (code, output["errors"], output["warnings"]) == (
+                    0, [], []), (label, argv)
+                assert (output["artifacts_checked"], output["artifacts_missing"],
+                        output["complete"]) == (1, 0, True), (label, argv)
+
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        shapes = [artifact.as_posix(), "./src/anchored.py",
+                  "src/../src/anchored.py"]
+        if os.name == "nt":
+            # The last one climbs above the root and comes back: Windows
+            # collapses `..` as text, so nothing outside is ever asked for.
+            shapes += [str(artifact), str(artifact)[0].lower() + str(artifact)[1:],
+                       str(artifact).upper(), "src\\anchored.py",
+                       "../absent/../proj/src/anchored.py"]
+        bare = tmp_path / "bare" / "issue-1.rpack"
+        bare.parent.mkdir()
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        for recorded in shapes:
+            _resign(rpack, lambda b: b["artifacts"][0].update(path=recorded))
+            shutil.copyfile(rpack, bare)
+            monkeypatch.chdir(proj)
+            green(["--rpack", str(rpack)], recorded)
+            green(["--rpack", str(bare)], recorded)
+            monkeypatch.chdir(elsewhere)
+            green(["--rpack", str(rpack)], recorded)
+            green(["--rpack", str(bare), "--project-root", str(proj)], recorded)
+            green(["--rpack", str(bare), "--project-root",
+                   os.path.join("..", "proj")], recorded)
+
+        # A string issue number that stays inside .forgeproof/.
+        (proj / ".forgeproof" / "chain-x").mkdir()
+        _resign(rpack, lambda b: (
+            b["artifacts"][0].update(path="src/anchored.py"),
+            b["issue"].update(number="x/../chain-1")))
+        monkeypatch.chdir(proj)
+        green(["--rpack", str(rpack)], "x/../chain-1")
+
+        # A path no filesystem can represent stays "not found".
+        nul = "src/a\x00b"
+        _resign(rpack, lambda b: (
+            b["artifacts"][0].update(path=nul), b["issue"].update(number=1)))
+        lenient, strict = _verify_four_modes(["--rpack", str(rpack)], capsys)[:2]
+        assert (lenient[0], json.loads(lenient[1])["warnings"]) == (
+            0, ["Artifact not found: " + nul])
+        assert (strict[0], json.loads(strict[1])["errors"]) == (
+            1, ["[strict] Artifact not found: " + nul])
+
+    def test_outside_messages_are_never_tamper_class(
+            self, tmp_path, monkeypatch, capsys):
+        """An outside path is missing evidence, never evidence of alteration:
+        neither message matches a tamper marker, and a recorded path that
+        itself spells one out cannot turn the report into a tamper verdict."""
+        for message in (self.ARTIFACT_OUTSIDE, self.CHAIN_OUTSIDE):
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in message] == []
+
+        proj = tmp_path / "w" / "proj"
+        rpack = _deploy_v12_project(proj)
+        (proj / ".forgeproof" / "chain-1").mkdir()
+        hostile = "../../Artifact tampered hash mismatch"
+
+        def both_outside(bundle: dict) -> None:
+            bundle["artifacts"] = [{"path": hostile, "operation": "modify",
+                                    "sha256": _OUTSIDE_SHA256}]
+            bundle["issue"]["number"] = "1/../../../../stolen"
+        _resign(rpack, both_outside)
+        monkeypatch.chdir(proj)
+        json_lenient, json_strict, md_lenient, md_strict = _verify_four_modes(
+            ["--rpack", str(rpack)], capsys)
+        messages = [self.CHAIN_OUTSIDE, self.ARTIFACT_OUTSIDE + hostile]
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (json_lenient[0], lenient["errors"], lenient["warnings"]) == (
+            0, [], messages)
+        assert (json_strict[0], strict["errors"], strict["warnings"]) == (
+            1, ["[strict] " + m for m in messages], [])
+        for _, out, _ in (md_lenient, md_strict):
+            assert out.splitlines()[0] == self.MD_INCOMPLETE
+            assert "TAMPER DETECTED" not in out
+
+    def test_unc_path_reaches_no_filesystem_call(
+            self, tmp_path, monkeypatch, capsys):
+        """A recorded path that names a network host is refused on its
+        spelling alone. On Windows, merely asking whether such a path exists
+        opens a session to the host, so nothing that could open it is ever
+        handed that name."""
+        spellings = ["//" + _PROBE_HOST + "/share/x"]
+        if os.name == "nt":
+            spellings.append("\\\\" + _PROBE_HOST + "\\share\\x")
+        for i, recorded in enumerate(spellings):
+            proj = tmp_path / str(i) / "proj"
+            rpack = _deploy_v12_project(proj)
+            _record_one_artifact(rpack, recorded)
+            monkeypatch.chdir(proj)
+            with monkeypatch.context() as patched:
+                _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            self._assert_artifact_outside(verdicts, recorded)
+
+    def test_root_spelled_through_an_alias(self, tmp_path, monkeypatch, capsys):
+        """A candidate is inside when its spelling is inside the root as
+        given OR the root resolved, so a root reached through an alias still
+        finds a canonical absolute path (a v1.0.x shape). The opposite
+        spelling, an alias path under a canonical root, is outside: it is
+        refused on spelling alone and never looked at."""
+        proj = tmp_path / "real" / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        link = tmp_path / "link"
+        _make_alias(link, tmp_path / "real")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+
+        _resign(rpack, lambda b: b["artifacts"][0].update(
+            path=artifact.as_posix()))
+        aliased = link / "proj" / ".forgeproof" / "issue-1.rpack"
+        for code, out, _ in _verify_four_modes(["--rpack", str(aliased)],
+                                               capsys)[:2]:
             output = json.loads(out)
             assert (code, output["errors"], output["warnings"]) == (0, [], [])
-            statuses = {c["name"]: c["status"] for c in output["checks"]}
-            assert statuses["chain_hash"] == "ok"
+            assert (output["artifacts_checked"], output["complete"]) == (1, True)
+
+        through_alias = (link / "proj" / "src" / "anchored.py").as_posix()
+        _resign(rpack, lambda b: b["artifacts"][0].update(path=through_alias))
+        self._assert_artifact_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], artifact,
+            (b"ANSWER = 42\n", b"ANSWER = 43\n", None, _A_DIRECTORY),
+            monkeypatch, capsys, forbidden=str(link)), through_alias)
+
+    def test_link_leaving_the_root_is_refused_before_it_is_followed(
+            self, tmp_path, monkeypatch, capsys):
+        """A symbolic link inside the project whose target is outside is read
+        (os.readlink) and refused; nothing is asked of the target. That
+        includes the POSIX shape `link/../file`, which reads as inside when
+        `..` is collapsed as text but is opened by the system in the parent
+        of the link's target: what is judged is the path that would be
+        opened."""
+        def cases(outside: Path):
+            # (recorded path, [(link under src/, its target, is a directory)])
+            secret = outside / "secret.txt"
+            climb = os.path.join("..", "..", "outside", "secret.txt")
+            yield "src/link.txt", [("link.txt", secret, False)]
+            yield "src/rel.txt", [("rel.txt", climb, False)]
+            yield "src/dir/secret.txt", [("dir", outside, True)]
+            yield "src/a.txt", [("a.txt", "b.txt", False),
+                                ("b.txt", secret, False)]
+            if os.name != "nt":
+                yield "src/sub/../secret.txt", [("sub", outside / "sub", True)]
+                # A link to the root itself stays inside; the `..` after it
+                # is what leaves.
+                yield "src/up/../outside/secret.txt", [
+                    ("up", outside.parent / "proj", True)]
+
+        for i in range(len(list(cases(tmp_path)))):
+            outside = tmp_path / str(i) / "outside"
+            (outside / "sub").mkdir(parents=True)
+            recorded, links = list(cases(outside))[i]
+            proj = tmp_path / str(i) / "proj"
+            rpack = _deploy_v12_project(proj)
+            for name, target, directory in links:
+                _symlink_or_skip(proj / "src" / name, target, directory)
+            _record_one_artifact(rpack, recorded)
+            monkeypatch.chdir(proj)
+            self._assert_artifact_outside(_one_verdict_in_every_state(
+                ["--rpack", str(rpack)], outside / "secret.txt",
+                _OUTSIDE_STATES, monkeypatch, capsys, untouched=outside),
+                recorded)
+
+        # The chain file itself is a link out of .forgeproof/.
+        proj = tmp_path / "chain" / "proj"
+        rpack = _deploy_v12_project(proj)
+        outside = tmp_path / "chain" / "outside"
+        outside.mkdir()
+        chain = proj / ".forgeproof" / "chain-1.json"
+        chain_bytes = chain.read_bytes()
+        chain.unlink()
+        _symlink_or_skip(chain, outside / "stolen.json")
+        monkeypatch.chdir(proj)
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], outside / "stolen.json",
+            (chain_bytes, b"[]\n", None, _A_DIRECTORY), monkeypatch, capsys,
+            untouched=outside))
+
+    def test_forgeproof_directory_leading_out_of_the_project_is_outside(
+            self, tmp_path, monkeypatch, capsys):
+        """The chain file is confined to the project as well as to its
+        .forgeproof directory. A .forgeproof that is itself a link to another
+        project's would otherwise hand a bundle that project's chain: its
+        timeline, its length, its commit id."""
+        orig = tmp_path / "orig"
+        rpack = _deploy_v12_project(orig)
+        chain_bytes = (orig / ".forgeproof" / "chain-1.json").read_bytes()
+        other = tmp_path / "other" / ".forgeproof"
+        other.mkdir(parents=True)
+        site = tmp_path / "site"
+        (site / "src").mkdir(parents=True)
+        shutil.copyfile(rpack, site / "issue-1.rpack")
+        shutil.copyfile(orig / "src" / "anchored.py", site / "src" / "anchored.py")
+        _make_alias(site / ".forgeproof", other)
+        monkeypatch.chdir(site)
+        # The link (a junction on Windows) is read and refused: nothing is
+        # asked of the directory it names.
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(site / "issue-1.rpack")], other / "chain-1.json",
+            (chain_bytes, b"[]\n", None, _A_DIRECTORY), monkeypatch, capsys,
+            untouched=other))
+
+    def test_forgeproof_directory_link_is_read_before_anything_resolves_it(
+            self, tmp_path, monkeypatch, capsys):
+        """os.path.realpath on Windows opens what it resolves, so a
+        .forgeproof that is a link to a network share has to be refused by
+        reading the link, before its path is handed to realpath. The link is
+        simulated: no real one may point at a host."""
+        orig = tmp_path / "orig"
+        rpack = _deploy_v12_project(orig)
+        site = tmp_path / "site"
+        (site / "src").mkdir(parents=True)
+        shutil.copyfile(rpack, site / "issue-1.rpack")
+        shutil.copyfile(orig / "src" / "anchored.py", site / "src" / "anchored.py")
+        link = os.path.normcase(str(site / ".forgeproof"))
+        target = ("\\\\?\\UNC\\" + _PROBE_HOST + "\\share\\x" if os.name == "nt"
+                  else "/" + _PROBE_HOST + "/share/x")
+        monkeypatch.chdir(site)
+        with monkeypatch.context() as patched:
+            seen = _watch_filesystem(patched, forbidden=_PROBE_HOST)
+            patched.setattr(os.path, "islink", lambda path: (
+                os.path.normcase(os.path.abspath(path)) == link))
+            patched.setattr(os, "readlink", lambda path: target)
+            verdicts = _verify_four_modes(
+                ["--rpack", str(site / "issue-1.rpack")], capsys)
+        self._assert_chain_outside(verdicts)
+        assert [call for call in seen
+                if call[0] == "realpath" and ".forgeproof" in call[1]] == []
+
+    def test_resolved_location_is_judged_when_the_walk_sees_no_link(
+            self, tmp_path, monkeypatch, capsys):
+        """Step 3 stands on its own. With the walk blinded (as it is to a
+        reparse point that is neither a symbolic link nor a junction), a
+        directory link still cannot lead out, because the resolved location
+        of the path is judged before anything is opened."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        _make_alias(proj / "src" / "jn", outside)
+        _record_one_artifact(rpack, "src/jn/secret.txt")
+        monkeypatch.chdir(proj)
+        verdicts = []
+        for state in _OUTSIDE_STATES:
+            _place(outside / "secret.txt", state)
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched)
+                patched.setattr(fp, "_is_link", lambda path: False)
+                verdicts.append(
+                    _verify_four_modes(["--rpack", str(rpack)], capsys))
+            # Resolving looks at where the link leads (on Windows it opens a
+            # handle there); the engine neither reads the target nor asks
+            # whether it exists.
+            assert [call for call in _reaching(seen, outside) if call[0] in (
+                "open", "stat", "exists", "is_file")] == []
+        assert all(v == verdicts[0] for v in verdicts)
+        self._assert_artifact_outside(verdicts[0], "src/jn/secret.txt")
+
+    @pytest.mark.skipif(os.name == "nt",
+                        reason="Windows collapses `..` as text before it opens a path")
+    def test_climb_above_the_root_and_back_is_outside_on_posix(
+            self, tmp_path, monkeypatch, capsys):
+        """POSIX opens a path one component at a time, so
+        `../probe/../proj/src/x` resolves only if the directory `../probe`
+        exists: opening it would tell a hostile bundle what is outside the
+        project. A recorded path that climbs above its root is outside even
+        though its collapsed spelling comes back in, and the verdict is the
+        same whatever is at the place it passes through."""
+        base = tmp_path / "w"
+        proj = base / "proj"
+        rpack = _deploy_v12_project(proj)
+        (proj / ".forgeproof" / "chain-1").mkdir()
+        probe = base / "probe"
+        monkeypatch.chdir(proj)
+
+        def verdicts_across_probe_states(where: Path) -> list:
+            return _one_verdict_in_every_state(
+                ["--rpack", str(rpack)], where,
+                (_A_DIRECTORY, None, b"a file\n"), monkeypatch, capsys,
+                untouched=where)
+
+        for recorded in ("../probe/../proj/src/anchored.py",
+                         f"{base.as_posix()}/probe/../proj/src/anchored.py",
+                         "../proj/src/anchored.py"):
+            _resign(rpack, lambda b: b["artifacts"][0].update(path=recorded))
+            self._assert_artifact_outside(
+                verdicts_across_probe_states(probe), recorded)
+
+        # The chain-file name climbs out of .forgeproof/ and comes back.
+        _resign(rpack, lambda b: (
+            b["artifacts"][0].update(path="src/anchored.py"),
+            b["issue"].update(number="1/../../probe/../.forgeproof/chain-1")))
+        self._assert_chain_outside(verdicts_across_probe_states(proj / "probe"))
+
+    @pytest.mark.skipif(os.name == "nt",
+                        reason="Windows does not let a working directory be removed")
+    def test_removed_working_directory_is_not_a_crash(
+            self, tmp_path, monkeypatch, capsys):
+        """With the working directory gone the cwd fallback has no root, so
+        nothing resolves there; the anchored lookup works as it always did."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)],
+                                               capsys)[:2]:
+            output = json.loads(out)
+            assert (code, output["errors"], output["warnings"]) == (0, [], [])
+            assert (output["artifacts_checked"], output["complete"]) == (1, True)
+        (proj / "src" / "anchored.py").unlink()
+        code, out, _ = _verify_four_modes(["--rpack", str(rpack)], capsys)[0]
+        assert (code, json.loads(out)["warnings"]) == (
+            0, ["Artifact not found: src/anchored.py"])
+
+    def test_link_inside_the_root_is_followed(self, tmp_path, monkeypatch, capsys):
+        """Links that stay inside the project are not an escape: an artifact
+        reached through two of them is checked as before."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        _symlink_or_skip(proj / "src" / "alias.py", "anchored.py")
+        _symlink_or_skip(proj / "src" / "again.py", "alias.py")
+        _resign(rpack, lambda b: b["artifacts"][0].update(path="src/again.py"))
+        monkeypatch.chdir(proj)
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)],
+                                               capsys)[:2]:
+            output = json.loads(out)
+            assert (code, output["errors"], output["warnings"],
+                    output["artifacts_checked"]) == (0, [], [], 1)
+
+    @pytest.mark.skipif(os.name != "nt",
+                        reason="spellings os.readlink returns on Windows")
+    def test_link_walk_reads_windows_target_forms(self, tmp_path, monkeypatch):
+        """On Windows os.readlink returns a target in the \\\\?\\ namespace,
+        and a link to a share as \\\\?\\UNC\\host\\share. Both are judged as
+        the ordinary path they name, and a target on another host is refused
+        without any call that could contact it (os.path.realpath on Windows
+        opens what it resolves, so the link is read first). The links here
+        are simulated: creating real ones needs a privilege."""
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        real = proj / "src" / "real.txt"
+        real.write_bytes(_OUTSIDE_SECRET)
+        outside = tmp_path / "outside" / "secret.txt"
+        outside.parent.mkdir()
+        outside.write_bytes(_OUTSIDE_SECRET)
+        link = proj / "src" / "link.txt"
+        host = _PROBE_HOST + "\\share\\x"
+        targets = {
+            "\\\\?\\" + str(real): True,
+            "real.txt": True,
+            "\\\\?\\" + str(outside): False,
+            str(outside): False,
+            "..\\..\\outside\\secret.txt": False,
+            "\\\\" + host: False,
+            # Every way a \\?\ target can name a host or a volume. Only a
+            # drive letter or UNC (in any case) is read as an ordinary path;
+            # the rest is outside without being resolved.
+            "\\\\?\\UNC\\" + host: False,
+            "\\\\?\\unc\\" + host: False,
+            "\\\\?\\Unc\\" + host: False,
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\" + host: False,
+            "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\" + host: False,
+            "\\\\?\\GLOBAL\\UNC\\" + host: False,
+            "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x": False,
+            "\\\\?\\" + str(real)[:2] + "x": False,
+            "\\\\.\\UNC\\" + host: False,
+            "\\??\\UNC\\" + host: False,
+        }
+        roots = fp._root_forms(proj)
+        for target, expected in targets.items():
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                patched.setattr(os.path, "islink", lambda path: (
+                    os.path.normcase(path) == os.path.normcase(str(link))))
+                patched.setattr(os, "readlink", lambda path, target=target: target)
+                assert fp._confined(roots, link, Path("src/link.txt")) is expected, target
+            assert _reaching(seen, outside.parent) == [], target
+            if not expected:
+                # Refused by reading the link: nothing resolved it.
+                assert [c for c in seen if c[0] == "realpath"] == [], target
+
+        # A project that itself lives on a share: \\?\UNC\host\share, in any
+        # case, is the same place as \\host\share. Nothing here may reach
+        # the filesystem.
+        share = "\\\\" + _PROBE_HOST + "\\share"
+        roots = (os.path.normcase(share + "\\proj\\"),) * 3
+        link = share + "\\proj\\src\\link.txt"
+        for target, expected in (
+                ("\\\\?\\UNC\\" + _PROBE_HOST + "\\share\\proj\\src\\real.txt", True),
+                ("\\\\?\\unc\\" + _PROBE_HOST + "\\share\\proj\\src\\real.txt", True),
+                ("\\\\?\\UNC\\" + _PROBE_HOST + "\\other\\x", False),
+                ("\\\\?\\C:\\proj\\src\\real.txt", False)):
+            with monkeypatch.context() as patched:
+                _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                # The project is fictional, so the engine's own question
+                # ("is this component a link?") is answered here.
+                patched.setattr(fp, "_is_link", lambda path: (
+                    os.path.normcase(path) == os.path.normcase(link)))
+                patched.setattr(os, "readlink", lambda path, target=target: target)
+                patched.setattr(os.path, "realpath", os.path.abspath)
+                assert fp._confined(roots, Path(link),
+                                    Path("src/link.txt")) is expected, target
+
+    @pytest.mark.skipif(os.name != "nt", reason="a colon names a drive or a "
+                        "stream only on Windows")
+    def test_component_that_looks_like_a_drive_is_walked_as_a_name(
+            self, tmp_path, monkeypatch):
+        """`src\\d:s` is the stream `s` of `src\\d`, and os.path.join would
+        take `d:s` for a path on drive D. The walk joins components with the
+        separator alone, so a one-letter link is still seen before anything
+        resolves it, and nothing is asked of another drive."""
+        proj = tmp_path / "proj"
+        (proj / "src" / "sub").mkdir(parents=True)
+        monkeypatch.chdir(proj)
+        roots = fp._root_forms(Path("."))
+        inside_proj = os.path.normcase(str(proj)) + "\\"
+
+        # src\d is (simulated) a link to a share; the system reports the
+        # link for the plain name and for any stream spelling of it.
+        link = os.path.normcase(str(proj / "src" / "d"))
+
+        def is_the_link(path) -> bool:
+            spelled = os.path.normcase(os.path.abspath(path))
+            return spelled == link or spelled.startswith(link + ":")
+        for recorded in ("src/d", "src/d:s", "src/d::$DATA", "src/d:s/more",
+                         "src/D::$INDEX_ALLOCATION/x"):
+            candidate = Path(recorded)
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                patched.setattr(os.path, "islink", is_the_link)
+                patched.setattr(os, "readlink", lambda path: (
+                    "\\\\?\\UNC\\" + _PROBE_HOST + "\\share\\f"))
+                assert fp._confined(roots, candidate, candidate) is False, recorded
+            assert [c for c in seen if c[0] == "realpath"] == [], recorded
+
+        # No link at all: every call the walk makes stays under the project.
+        for recorded in ("src/d:secret.txt", "src/d:/Windows/win.ini",
+                         "src/d:", "src/sub/q:x/y"):
+            candidate = Path(recorded)
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched)
+                fp._confined(roots, candidate, candidate)
+            assert [c for c in seen if c[0] in ("lstat", "islink", "readlink")
+                    and not os.path.normcase(os.path.abspath(c[1])).startswith(
+                        inside_proj)] == [], recorded
+
+    def test_junction_leaving_the_root_is_read_and_refused(
+            self, tmp_path, monkeypatch, capsys):
+        """A Windows junction is not a symbolic link (os.path.islink says
+        no), but it names another place just the same. The walk reads it
+        like a link, so nothing is asked of the directory it names. One that
+        stays inside the project is followed as before. (Elsewhere the
+        directory link is a symbolic link.)"""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        _make_alias(proj / "src" / "jn", outside)
+        _record_one_artifact(rpack, "src/jn/secret.txt")
+        monkeypatch.chdir(proj)
+        self._assert_artifact_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], outside / "secret.txt", _OUTSIDE_STATES,
+            monkeypatch, capsys, untouched=outside), "src/jn/secret.txt")
+
+        (proj / "lib").mkdir()
+        shutil.copyfile(proj / "src" / "anchored.py", proj / "lib" / "anchored.py")
+        _make_alias(proj / "src" / "in", proj / "lib")
+        _resign(rpack, lambda b: b.update(artifacts=[{
+            "path": "src/in/anchored.py", "operation": "create",
+            "sha256": fp.sha256_file(proj / "lib" / "anchored.py")}]))
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)],
+                                               capsys)[:2]:
+            output = json.loads(out)
+            assert (code, output["errors"], output["warnings"],
+                    output["artifacts_checked"]) == (0, [], [], 1)
+
+    def test_error_while_judging_means_outside(
+            self, tmp_path, monkeypatch, capsys):
+        """An OSError from resolving the candidate, or from reading a link,
+        means the path is outside: never inside, and never a traceback. The
+        file here is the genuine in-project artifact, so "inside" would be
+        visible as a checked artifact."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        monkeypatch.chdir(proj)
+        roots = fp._root_forms(proj)
+        real_realpath = os.path.realpath
+
+        def realpath_refuses(path, *args, **kwargs):
+            if os.path.basename(path) == "anchored.py":
+                raise PermissionError(13, "Permission denied")
+            return real_realpath(path, *args, **kwargs)
+
+        def readlink_refuses(path):
+            raise PermissionError(13, "Permission denied")
+
+        for patches in (
+                [(os.path, "realpath", realpath_refuses)],
+                [(os.path, "islink", lambda path: (
+                    os.path.basename(path) == "anchored.py")),
+                 (os, "readlink", readlink_refuses)]):
+            with monkeypatch.context() as patched:
+                for owner, name, fake in patches:
+                    patched.setattr(owner, name, fake)
+                assert fp._confined(roots, artifact,
+                                    Path("src/anchored.py")) is False, patches
+                verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            self._assert_artifact_outside(verdicts, "src/anchored.py")
+
+    @pytest.mark.skipif(os.name != "nt", reason="share roots are a Windows form")
+    def test_project_at_a_share_root_or_a_drive_root(
+            self, tmp_path, monkeypatch, capsys):
+        """A root that is the root of a share, or of a drive, contains its
+        children like any other directory. (Only this machine's own
+        administrative share is used.)"""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        from_root = artifact.relative_to(artifact.anchor)
+        bare = tmp_path / "bare" / "issue-1.rpack"
+        bare.parent.mkdir()
+        _resign(rpack, lambda b: b["artifacts"][0].update(
+            path=from_root.as_posix()))
+        shutil.copyfile(rpack, bare)
+        # cwd = project: the chain is found there, and the recorded path
+        # (spelled from the drive root) can only be found at the anchor.
+        monkeypatch.chdir(proj)
+
+        drive_root = Path(artifact.anchor)
+        assert fp._confined(fp._root_forms(drive_root), drive_root / from_root,
+                            from_root) is True
+        share = "\\\\localhost\\" + artifact.drive[0] + "$"
+        if not os.path.isdir(share):
+            pytest.skip(f"the administrative share {share} is not reachable here")
+        spellings = (share, share + "\\", share.replace("\\", "/"),
+                     "\\\\?\\UNC\\" + share[2:])
+        for root in spellings:
+            assert fp._confined(fp._root_forms(Path(root)), Path(root) / from_root,
+                                from_root) is True, root
+        for root in (artifact.anchor, *spellings[:3]):
+            for code, out, _ in _verify_four_modes(
+                    ["--rpack", str(bare), "--project-root", root], capsys)[:2]:
+                output = json.loads(out)
+                assert (code, output["errors"], output["warnings"]) == (
+                    0, [], []), root
+                assert (output["artifacts_checked"],
+                        output["complete"]) == (1, True), root
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows path normalization")
+    def test_directory_name_ending_in_a_space_stays_not_found(
+            self, tmp_path, monkeypatch, capsys):
+        """os.path.realpath can answer in the \\\\?\\ namespace (it does for a
+        directory component that ends in a space or a dot when the file is
+        absent). That is still a place inside the project, so the artifact
+        is "not found" as before, not "outside"."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        monkeypatch.chdir(proj)
+        for recorded in ("src /anchored.py", "src ./anchored.py",
+                         "src/. /anchored.py"):
+            _resign(rpack, lambda b: b["artifacts"][0].update(path=recorded))
+            lenient, strict = _one_verdict_in_every_state(
+                ["--rpack", str(rpack)], proj / "src" / "anchored.py",
+                (None, b"ANSWER = 42\n"), monkeypatch, capsys)[:2]
+            assert (lenient[0], json.loads(lenient[1])["warnings"]) == (
+                0, ["Artifact not found: " + recorded])
+            assert (strict[0], json.loads(strict[1])["errors"]) == (
+                1, ["[strict] Artifact not found: " + recorded])
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows case folding")
+    def test_look_alike_of_the_root_is_outside(
+            self, tmp_path, monkeypatch, capsys):
+        """A sibling directory whose name differs from the root's only by a
+        character that a case fold maps to an ASCII letter (KELVIN SIGN for
+        `K`) is another directory: NTFS keeps the two apart. The resolved
+        comparison folds ASCII case only, so a file there is outside even
+        when the lexical comparison is taken in (ntpath.normcase falls back
+        to str.lower, which folds the sign, where LCMapStringEx is missing).
+        ASCII case spellings of the real root still match."""
+        proj = tmp_path / "Kit"
+        rpack = _deploy_v12_project(proj)
+        twin = tmp_path / ("\u212ait")
+        twin.mkdir()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["Kit", "\u212ait"]
+        monkeypatch.chdir(proj)
+
+        def lower(path) -> str:
+            return os.fspath(path).replace("/", "\\").lower()
+
+        for normcase in (os.path.normcase, lower):
+            recorded = str(twin / "secret.txt")
+            _record_one_artifact(rpack, recorded)
+            verdicts = []
+            for state in _OUTSIDE_STATES:
+                _place(twin / "secret.txt", state)
+                with monkeypatch.context() as patched:
+                    seen = _watch_filesystem(patched)
+                    patched.setattr(os.path, "normcase", normcase)
+                    verdicts.append(
+                        _verify_four_modes(["--rpack", str(rpack)], capsys))
+                assert [c for c in _reaching(seen, twin) if c[0] in (
+                    "open", "stat", "exists", "is_file")] == []
+            assert all(v == verdicts[0] for v in verdicts)
+            self._assert_artifact_outside(verdicts[0], recorded)
+
+            upper = str(proj / "src" / "anchored.py").upper()
+            _resign(rpack, lambda b: b.update(artifacts=[{
+                "path": upper, "operation": "create",
+                "sha256": fp.sha256_file(proj / "src" / "anchored.py")}]))
+            with monkeypatch.context() as patched:
+                patched.setattr(os.path, "normcase", normcase)
+                code, out, _ = _verify_four_modes(
+                    ["--rpack", str(rpack)], capsys)[1]
+            output = json.loads(out)
+            assert (code, output["errors"], output["artifacts_checked"]) == (
+                0, [], 1)
+
+    def test_link_walk_stops_after_forty_hops(self, tmp_path, monkeypatch):
+        """Forty links in a row are followed, as the Linux kernel does; a
+        longer run, or a loop, is outside. The links are simulated so the
+        limit is tested on every platform."""
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        roots = fp._root_forms(proj)
+
+        def number(path) -> int:
+            name = os.path.basename(path)
+            return int(name[1:]) if name[:1] == "l" and name[1:].isdigit() else -1
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "readlink", lambda path: f"l{number(path) + 1}")
+            for length, expected in ((40, True), (41, False)):
+                # l0 -> l1 -> ... -> l<length>, the last one not a link.
+                patched.setattr(os.path, "islink", lambda path, length=length: (
+                    0 <= number(path) < length))
+                assert fp._confined(roots, proj / "l0", Path("l0")) is expected, length
+            patched.setattr(os.path, "islink",
+                            lambda path: os.path.basename(path) == "loop")
+            patched.setattr(os, "readlink", lambda path: "loop")
+            assert fp._confined(roots, proj / "loop", Path("loop")) is False

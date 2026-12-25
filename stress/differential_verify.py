@@ -47,8 +47,9 @@ prints is the same path, and nothing is normalized:
 The run prints `differences:` (runs where the two engines differ) and
 `pending:` (ledger entries with a pending run). `--require-zero-pending`
 makes a pending entry a failure. A case that needs a symbolic link or a
-junction the platform will not create is not run; it is printed on a
-`skipped:` line and counted.
+junction the platform will not create, or this machine's administrative
+share when it cannot be reached, is not run; it is printed on a `skipped:`
+line and counted.
 
 A ledger entry tagged with an RQ (PLAN_v1.4.1.md section 1) exists only
 because that proposal was accepted: declining the RQ means deleting its
@@ -60,7 +61,7 @@ otherwise; 2 when the arguments are wrong or `--old` is not the pinned engine.
 
 What it never does. It never writes under the repository: the frozen fixtures
 are copied into the temporary corpus. It never points an engine at a remote
-host: the one UNC case names `//localhost/<drive>$/...`, and the other-drive
+host: the UNC cases name `//localhost/<drive>$`, and the other-drive
 cases use a drive letter that does not exist on this machine. That a UNC name
 reaches no filesystem call at all is proven by a unit test of the new engine,
 not here.
@@ -488,11 +489,11 @@ class Corpus:
                 for fmt, strict in MODES]
         self.cases.append(Case(name, runs, expect, prepare, same_as, rq))
 
-    def skip(self, name: str) -> None:
+    def skip(self, name: str, why: str | None = None) -> None:
         self.skipped.append(name)
-        print(f"skipped: {name} (cannot create a "
-              f"{'junction' if os.name == 'nt' else 'symbolic link'} here)",
-              flush=True)
+        why = why or ("cannot create a "
+                      f"{'junction' if os.name == 'nt' else 'symbolic link'} here")
+        print(f"skipped: {name} ({why})", flush=True)
 
     def seal(self, bundle: dict) -> bytes:
         """Sign with the harness key and drop the attestation, so no other
@@ -638,6 +639,38 @@ class Corpus:
         self.verify('path shape: issue number "x/../chain-996"', TEMPLATE_L1,
                     self.template("shape-chain", inside_chain))
 
+        # .forgeproof is a link to a directory inside the project.
+        name = "path shape: .forgeproof linked to a directory inside the project"
+        proj = self.template("shape-forgeproof-link")
+        shutil.move(str(proj / ".forgeproof"), str(proj / "provenance"))
+        if make_alias(proj / ".forgeproof", proj / "provenance"):
+            self.verify(name, TEMPLATE_L1, proj)
+        else:
+            self.skip(name)
+
+        if os.name != "nt":
+            return
+
+        # The project root is the root of a share (this machine's own
+        # administrative share); the path is recorded from the drive root.
+        # cwd is the project, where the chain file is found.
+        name = "share root: --project-root //localhost/<drive>$"
+        proj = self.template("shape-share-root", recorded_as(
+            lambda proj: (proj / TEMPLATE_ARTIFACT).relative_to(
+                proj.anchor).as_posix()))
+        share = f"//localhost/{proj.drive[0]}$"
+        if os.path.isdir(share):
+            self.verify(name, [*TEMPLATE_L1, "--project-root", share], proj)
+        else:
+            self.skip(name, f"{share} is not reachable here")
+
+        # A directory component ending in a space, the file absent: os.path
+        # .realpath answers in the \\?\ namespace; still "Artifact not found".
+        proj = self.template("shape-trailing-space", recorded_as(
+            lambda proj: TEMPLATE_ARTIFACT.replace("/", " /", 1)))
+        (proj / TEMPLATE_ARTIFACT).unlink()
+        self.verify("path shape: src /x with the file absent", TEMPLATE_L1, proj)
+
     def evidence_and_tamper(self) -> None:
         def after(slug: str, edit: Callable[[Path], None]) -> Path:
             proj = self.template(slug)
@@ -745,17 +778,41 @@ class Corpus:
         recorded = (self.root / "x-alias" / "link" / "proj"
                     / TEMPLATE_ARTIFACT).as_posix()
 
-        def through_alias(bundle: dict, proj: Path) -> None:
-            bundle["artifacts"][0]["path"] = recorded
-        proj = self.template("x-alias", through_alias)
+        def spelled(recorded: str) -> Callable[[dict, Path], None]:
+            def mutate(bundle: dict, proj: Path) -> None:
+                bundle["artifacts"][0]["path"] = recorded
+            return mutate
+
+        def as_signed_then_modified(name: str, proj: Path, recorded: str,
+                                    rq: str | None = None) -> None:
+            # The recorded path leads to the project's own artifact, which
+            # v1.4.0 opened. One bundle, two rows: the file as signed, then
+            # modified. Not checked means not checked: both are as X1.
+            artifact = proj / TEMPLATE_ARTIFACT
+            for label, state in (("", artifact.read_bytes()),
+                                 (", file modified", b"modified after signing\n")):
+                self.verify(name + label, TEMPLATE_L1, proj,
+                            expect=expect_artifact_outside(recorded),
+                            prepare=partial(place, artifact, state),
+                            same_as=name if label else None, rq=rq)
+
+        proj = self.template("x-alias", spelled(recorded))
         if make_alias(proj.parent.parent / "link", proj.parent):
-            self.verify(name, TEMPLATE_L1, proj,
-                        expect=expect_artifact_outside(recorded), rq="RQ4")
+            as_signed_then_modified(name, proj, recorded, rq="RQ4")
         else:
             self.skip(name)
 
         backslash = "..\\..\\outside\\secret.txt"
         if os.name == "nt":
+            for i, recorded in enumerate(("src/nul", "nul", "con")):
+                self.verify(f"X14 device name {recorded}", TEMPLATE_L1,
+                            self.template(f"x-device-{i}", entry(recorded)),
+                            expect=expect_artifact_outside(recorded))
+            recorded = "\\\\?\\" + str(self.root / "x-namespace" / "w" / "proj"
+                                        / TEMPLATE_ARTIFACT)
+            as_signed_then_modified(
+                "X15 the in-project file spelled \\\\?\\<drive>:\\...",
+                self.template("x-namespace", spelled(recorded)), recorded)
             states("x-backslash", lambda outside: backslash, [
                 ("X6 ..\\..\\outside (a climb on Windows)", SECRET)])
             states("x-unc", lambda outside: "//localhost/{}$".format(
@@ -786,6 +843,23 @@ class Corpus:
                         self.template("x-symlink", link),
                         expect=expect_artifact_outside("src/link.txt"))
 
+            # POSIX takes `..` from wherever the path has arrived, so a path
+            # that climbs above the root and returns resolves only if every
+            # directory it names exists.
+            recorded = "../proj/" + TEMPLATE_ARTIFACT
+            as_signed_then_modified(
+                "X12 ../proj/... climbs to the root's parent and returns",
+                self.template("x-climb-back", spelled(recorded)), recorded)
+            recorded = "../probe/../proj/" + TEMPLATE_ARTIFACT
+            proj = self.template("x-climb-probe", spelled(recorded))
+            present = "X12 ../probe/../proj/..., the directory ../probe present"
+            for name, state in ((present, DIRECTORY),
+                                ("X12 ../probe/../proj/..., ../probe absent", None)):
+                self.verify(name, TEMPLATE_L1, proj,
+                            expect=expect_artifact_outside(recorded),
+                            prepare=partial(place, proj.parent / "probe", state),
+                            same_as=None if name == present else present)
+
     def outside_chain(self) -> None:
         stolen = self.root / "x-chain" / "outside" / "stolen.json"
         stolen.parent.mkdir(parents=True)
@@ -800,6 +874,27 @@ class Corpus:
         self.verify("X10 chain file climbs out, outside file absent",
                     TEMPLATE_L1, proj, expect=expect_chain_outside(),
                     prepare=partial(place, stolen, None), same_as=present)
+
+        # .forgeproof is a link out of the project, to a directory that holds
+        # a chain file. The bundle sits beside it, so the anchor is the
+        # project and only the chain lookup goes through the link.
+        present = "X13 .forgeproof is a link out of the project, chain file behind it"
+        absent = "X13 .forgeproof is a link out of the project, no chain file behind it"
+        proj = self.template("x-forgeproof-link")
+        other = self.root / "x-forgeproof-link" / "other" / ".forgeproof"
+        other.parent.mkdir()
+        shutil.move(str(proj / ".forgeproof"), str(other))
+        shutil.copyfile(other / "issue-996.rpack", proj / "issue-996.rpack")
+        chain = other / Path(TEMPLATE_CHAIN).name
+        if make_alias(proj / ".forgeproof", other):
+            argv = ["--rpack", "issue-996.rpack"]
+            self.verify(present, argv, proj, expect=expect_chain_outside(),
+                        prepare=partial(place, chain, chain.read_bytes()))
+            self.verify(absent, argv, proj, expect=expect_chain_outside(),
+                        prepare=partial(place, chain, None), same_as=present)
+        else:
+            self.skip(present)
+            self.skip(absent)
 
     def gate_bom(self) -> None:
         proj = self.root / "gate-bom" / "proj"
