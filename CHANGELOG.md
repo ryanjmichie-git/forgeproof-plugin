@@ -2,7 +2,7 @@
 
 All notable changes to ForgeProof are documented in this file.
 
-## [1.4.1] - Unreleased
+## [1.4.1] - 2026-12-25
 
 "Verify hardening." A security patch to the verifier, in the line of v1.2.1
 and v1.2.2. **No bundle byte and no format change**: the format stays at
@@ -18,8 +18,8 @@ case goes the other way: on Windows, a genuine bundle on which v1.4.0 ended
 in a traceback now verifies (the key-comment item under Fixed). Some
 genuine bundles are *reported* differently, and under `--strict` they now
 fail. They are listed under Compatibility; read that section before
-upgrading a strict CI check. **forgeproof-verify will re-vendor this verifier
-as v1.1.1.** Until it does, the Action (v1.1.0) runs the v1.3.0 verifier,
+upgrading a strict CI check. **forgeproof-verify v1.1.1 (commit `0a54de6`)
+vendors this verifier.** The Action at v1.1.0 runs the v1.3.0 verifier,
 which has none of these fixes.
 
 ### Security
@@ -257,6 +257,10 @@ which has none of these fixes.
 - `skills/verify/SKILL.md` explains the three new message families, so they
   are not reported as tamper. `docs/branch-protection.md` gains guidance for
   the strict outside-path failure.
+- The dogfood workflow (`.github/workflows/verify-provenance.yml`) and the
+  consumer recipe (`README.md`, `docs/branch-protection.md`) pin
+  `forgeproof-verify` **v1.1.1** (commit `0a54de6`), which vendors this
+  engine.
 - `ROADMAP.md`: opens the v1.4.1 block; v1.5.0 is re-scoped to named SSH
   signing keys and OpenSSH's hybrid post-quantum key type; the Sigstore tier
   moves to v1.7.0.

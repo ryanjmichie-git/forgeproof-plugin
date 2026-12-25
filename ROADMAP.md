@@ -119,7 +119,7 @@ Fixed the two launch-critical hook bugs: missing top-level `hooks` wrapper in `h
 
 ---
 
-### 🔨 v1.4.1 — Verify hardening
+### ✅ v1.4.1 — Verify hardening
 
 A security patch to the verifier, in the tradition of v1.2.1 and v1.2.2: no bundle byte, no format change, and no genuine bundle turns red in default mode. Verifying a stranger's bundle has to be safe before anything else on this roadmap matters.
 

@@ -47,7 +47,7 @@ jobs:
     if: startsWith(github.head_ref, 'forgeproof/')
     steps:
       - uses: actions/checkout@v4
-      - uses: ryanjmichie-git/forgeproof-verify@6101dd74e10d94fb28b1e25f7435eda070b052ca # v1.1.0
+      - uses: ryanjmichie-git/forgeproof-verify@0a54de61325a7d3625609ddb249acfd38b11b04f # v1.1.1
 ```
 
 Pin the Action by **full commit SHA** (as above) — that is the only reference

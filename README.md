@@ -118,7 +118,7 @@ jobs:
     if: startsWith(github.head_ref, 'forgeproof/')
     steps:
       - uses: actions/checkout@v4
-      - uses: ryanjmichie-git/forgeproof-verify@6101dd74e10d94fb28b1e25f7435eda070b052ca # v1.1.0
+      - uses: ryanjmichie-git/forgeproof-verify@0a54de61325a7d3625609ddb249acfd38b11b04f # v1.1.1
 ```
 
 With the head-branch filter, human PRs skip the check (skipped counts as satisfied) while `forgeproof/*` branches must verify. Full setup — rulesets, classic branch protection, fork-PR behavior, strict-vs-lenient guidance — in [docs/branch-protection.md](docs/branch-protection.md).
