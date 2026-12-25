@@ -204,6 +204,44 @@ jobs:
       - name: "Detection: XML and magic rule against every fixture and layout, limits asserted"
         run: python stress/check_detection.py
 
+  # The v1.4.1 claim, proven mechanically on every push: on the genuine
+  # corpus `verify` prints and returns what the v1.4.0 engine does (stdout,
+  # stderr and exit code, byte for byte), and it differs only where the
+  # ledger in stress/differential_verify.py names the outcome. The oracle is
+  # the engine at the v1.4.0 tag, and the harness refuses any other file by
+  # sha256. Every step runs under bash: a PowerShell redirect would re-encode
+  # the oracle. The harness exits 0 when it skips a case the platform cannot
+  # set up, so the job fails unless its summary prints `skipped: 0`.
+  verify-differential:
+    name: verify differential (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Fetch the v1.4.0 engine (the oracle)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin tag v1.4.0
+          git show v1.4.0:skills/run/scripts/forgeproof.py > "$RUNNER_TEMP/forgeproof_v140.py"
+          python -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(), sys.argv[1])" "$RUNNER_TEMP/forgeproof_v140.py"
+      - name: "Differential: genuine corpus byte-identical, every ledger entry holds, none pending or skipped"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python stress/differential_verify.py --old "$RUNNER_TEMP/forgeproof_v140.py" \
+            --new skills/run/scripts/forgeproof.py --require-zero-pending | tee "$RUNNER_TEMP/differential.txt"
+          if ! tr -d '\r' < "$RUNNER_TEMP/differential.txt" | grep -x 'skipped: 0'; then
+            echo "the harness skipped a case on this platform (see its skipped: lines)" >&2
+            exit 1
+          fi
+
   validate:
     name: claude plugin validate
     runs-on: ubuntu-latest
