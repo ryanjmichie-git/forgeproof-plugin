@@ -45,8 +45,48 @@ const BASES = [
 const SUFFIXES = ["", "\n", "\r", "\u2028", "\u2029", "\r\n", "\n\n"];
 // Inside the public_key comment: the line terminators, a character outside
 // the BMP, and a lone surrogate (`.` and a negated class must agree on both
-// with and without the `u` flag).
-const IN_COMMENT = ["\r", "\n", "\u2028", "\u2029", "\u{1F600}", "\uD83D"];
+// with and without the `u` flag), then white space that is not a line
+// terminator (TAB, U+000B, U+000C, U+0085, U+00A0, U+FEFF), which `.`
+// matches.
+const IN_COMMENT = [
+  "\r", "\n", "\u2028", "\u2029", "\u{1F600}", "\uD83D",
+  "\t", "\u000B", "\u000C", "\u0085", "\u00A0", "\uFEFF",
+];
+
+// For each pattern: a valid value with an ordinary character before it or
+// after it (a pattern that lost its `^`, or whose end refuses only a line
+// terminator or only white space, accepts these), then strings on either
+// side of each token: every class member and range end, every quantifier
+// bound, every literal.
+const HEAD_LINE = "-----BEGIN SSH SIGNATURE-----\n";
+const TAIL_LINE = "-----END SSH SIGNATURE-----";
+const AROUND = [
+  // version
+  "x1.0.0", " 1.0.0", "21.1.0", "01.0.0", "1.0.0x", "1.0.0 ", "1.1.0.x",
+  "1.9.9", "1.0.10", "1x0.0", "1.0x0", "10.0", "1.00", "1..0", "1.0.",
+  ".0.0",
+  // sha256hex
+  "0" + HEX, "zz" + HEX, " " + HEX, HEX + "0", HEX + "zz", HEX + " ",
+  HEX.slice(1) + "g",
+  // payload
+  "Q", "AZaz09+/", "!QUJD", " QUJD", "QUJD!", "QUJD ", "QQ==x", "QU JD",
+  "QUJ_", "QUJ-",
+  // public_key
+  "x" + KEY, " " + KEY, KEY + "!", KEY + "\t",
+  "ssh-ed25519 AZaz09+/=", "ssh-ed25519 A", "ssh-ed25519 ",
+  "ssh-ed25519 AA_A", "ssh-ed25519 AA-A",
+  "ssh-ed25519AAAA", "ssh-ed25519  AAAA", "sshxed25519 AAAA",
+  // signature
+  "x" + ARMOR, " " + ARMOR, ARMOR + "x", ARMOR + " trailing", ARMOR + "-",
+  ARMOR.slice(4),
+  HEAD_LINE + TAIL_LINE, HEAD_LINE + "AZaz09+/=\n" + TAIL_LINE,
+  HEAD_LINE + "AAAA" + TAIL_LINE,
+  HEAD_LINE + "AA_A\n" + TAIL_LINE, HEAD_LINE + "AA-A\n" + TAIL_LINE,
+  HEAD_LINE + "AA AA\n" + TAIL_LINE, HEAD_LINE + "AAAA\r\n" + TAIL_LINE,
+  "-----BEGIN SSH SIGNATURE-----\r\nAAAA\n" + TAIL_LINE,
+  ARMOR.replace("BEGIN SSH SIG", "BEGIN SSHxSIG"),
+  ARMOR.replace("END SSH SIG", "END SSHxSIG"),
+];
 
 function corpus() {
   const strings = [];
@@ -54,6 +94,7 @@ function corpus() {
     for (const suffix of SUFFIXES) strings.push(base + suffix);
   }
   for (const inside of IN_COMMENT) strings.push(KEY + " a" + inside + "b");
+  for (const around of AROUND) strings.push(around);
   return strings;
 }
 
