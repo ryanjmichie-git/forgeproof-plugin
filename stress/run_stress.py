@@ -723,6 +723,19 @@ def scenario_validation(rec: Recorder, interp_name: str, exe: str,
         expect(p.returncode != 0, "malformed rpack must fail")
         expect("Traceback (most recent call last)" not in p.stderr,
                "raw traceback on malformed rpack")
+        for label, raw, where, marker in (
+                ("UTF-16 with BOM", "{}".encode("utf-16"), "stderr",
+                 "bundle is not UTF-8 text"),
+                ("version: []", b'{"version": []}', "stdout",
+                 "Bundle malformed: version is an array or object"),
+                ("artifacts: 5", b'{"artifacts": 5}', "stdout",
+                 "Bundle malformed: artifacts is not an array")):
+            bad.write_bytes(raw)
+            p = engine(exe, ["verify", "--rpack", "bad.rpack"], proj)
+            expect(p.returncode == 1, f"{label}: rc={p.returncode}, expected 1")
+            expect("Traceback (most recent call last)" not in p.stderr,
+                   f"raw traceback on {label}")
+            expect(marker in getattr(p, where), f"{label}: {where} lacks {marker!r}")
     c("verify: malformed rpack dies clean (no traceback)", fn_malformed_rpack)
 
     def fn_gate_wrong_shape():

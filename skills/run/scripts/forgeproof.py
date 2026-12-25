@@ -86,6 +86,8 @@ def read_json_file(path: Path, what: str) -> Any:
         text = path.read_text(encoding="utf-8-sig")  # tolerate a UTF-8 BOM
     except OSError as e:
         die(f"cannot read {what} ({path}): {e}")
+    except UnicodeDecodeError as e:
+        die(f"{what} is not UTF-8 text ({path}): {e}")
     try:
         return json.loads(text)
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
@@ -1992,16 +1994,22 @@ def cmd_verify(args: argparse.Namespace) -> None:
     # version: an audit report must describe the bundle it verified, not the
     # verifier that ran.
     format_ok = bundle.get("format") == RPACK_FORMAT
-    version_known = bundle.get("version") in KNOWN_RPACK_VERSIONS
+    version_malformed = isinstance(bundle.get("version"), (list, dict))
+    version_known = (not version_malformed
+                     and bundle.get("version") in KNOWN_RPACK_VERSIONS)
     unknown_version_msg = (
         f"Unknown bundle version: {bundle.get('version')} "
         f"(known: {', '.join(sorted(KNOWN_RPACK_VERSIONS))})")
     if not format_ok:
         errors.append(f"Unknown format: {bundle.get('format')}")
-    if not version_known:
+    if version_malformed:
+        errors.append("Bundle malformed: version is an array or object")
+    elif not version_known:
         warnings.append(unknown_version_msg)
     if not format_ok:
         check("format", "fail", f"Unknown format: {bundle.get('format')}")
+    elif version_malformed:
+        check("format", "fail", "Bundle malformed: version is an array or object")
     elif not version_known:
         check("format", "warn", unknown_version_msg)
     else:
@@ -2100,8 +2108,20 @@ def cmd_verify(args: argparse.Namespace) -> None:
         chain_file = None
     chain_found = bool(chain_file and chain_file.is_file())
     chain_blocks: list | None = None
+    chain_decodable = True
     if chain_found:
-        actual_chain_hash = sha256_hex(chain_file.read_text())
+        try:
+            chain_text = chain_file.read_text()
+            chain_file.read_text(encoding="utf-8-sig")  # step 5's read
+        except UnicodeDecodeError:
+            chain_decodable = False
+    if not chain_decodable:
+        errors.append("Chain hash mismatch: chain file has been modified since bundle was signed")
+        check("chain_hash", "fail",
+              "chain file has been modified since bundle was signed")
+        check("chain_linkage", "fail", "chain file is not decodable text")
+    elif chain_found:
+        actual_chain_hash = sha256_hex(chain_text)
         if actual_chain_hash != bundle.get("chain_hash"):
             errors.append(f"Chain hash mismatch: chain file has been modified since bundle was signed")
             check("chain_hash", "fail",
@@ -2166,7 +2186,25 @@ def cmd_verify(args: argparse.Namespace) -> None:
     artifacts_missing = 0
     artifacts_tampered = 0
     artifact_rows: list[dict] = []
-    for artifact in bundle.get("artifacts", []):
+    artifacts_malformed: list[str] = []
+    artifact_entries = bundle.get("artifacts", [])
+    if not isinstance(artifact_entries, list):
+        # {} and "" were always read as no artifacts; anything else is malformed.
+        if artifact_entries not in ({}, ""):
+            artifacts_malformed.append("Bundle malformed: artifacts is not an array")
+            errors.append(artifacts_malformed[-1])
+        artifact_entries = []
+    for i, artifact in enumerate(artifact_entries):
+        if not isinstance(artifact, dict):
+            artifacts_malformed.append(
+                f"Bundle malformed: artifact entry {i} is not an object")
+            errors.append(artifacts_malformed[-1])
+            continue
+        if not isinstance(artifact.get("path"), str):
+            artifacts_malformed.append(
+                f"Bundle malformed: artifact entry {i} has no string path")
+            errors.append(artifacts_malformed[-1])
+            continue
         recorded_path = Path(artifact["path"])
         anchored_artifact = anchor / recorded_path
         # Deliberate asymmetry: the chain path uses is_file() with a cwd
@@ -2207,6 +2245,11 @@ def cmd_verify(args: argparse.Namespace) -> None:
                                       "sha256": artifact.get("sha256", ""),
                                       "status": "tampered"})
                 continue
+            if "sha256" not in artifact:
+                artifacts_malformed.append(
+                    f"Bundle malformed: artifact entry {i} has no sha256")
+                errors.append(artifacts_malformed[-1])
+                continue
             if actual_hash != artifact["sha256"]:
                 errors.append(f"Artifact tampered: {artifact['path']} hash mismatch")
                 artifacts_tampered += 1
@@ -2234,7 +2277,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
     if artifacts_missing > 0:
         info(f"Artifacts: {artifacts_missing} files not found (may be in a different checkout)")
 
-    if artifacts_tampered > 0:
+    if artifacts_malformed:
+        check("artifacts", "fail", "; ".join(artifacts_malformed[:3]))
+    elif artifacts_tampered > 0:
         check("artifacts", "fail",
               f"{artifacts_tampered} tampered/unreadable, {artifacts_checked} checked, "
               f"{artifacts_missing} missing")
@@ -2246,11 +2291,24 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
     # 7. Check requirement coverage
     eval_info = bundle.get("evaluation", {})
+    eval_malformed = ""
+    if not isinstance(eval_info, dict):
+        eval_malformed = "Bundle malformed: evaluation is not an object"
+        eval_info = {}
     eval_status = eval_info.get("status", "unknown")
     uncovered = eval_info.get("uncovered_requirements", [])
     if uncovered:
-        warnings.append(f"Uncovered requirements: {', '.join(uncovered)}")
-        check("coverage", "warn", f"Uncovered requirements: {', '.join(uncovered)}")
+        try:
+            uncovered_msg = f"Uncovered requirements: {', '.join(uncovered)}"
+        except TypeError:
+            eval_malformed = ("Bundle malformed: evaluation.uncovered_requirements "
+                              "is not a list of strings")
+    if eval_malformed:
+        errors.append(eval_malformed)
+        check("coverage", "fail", eval_malformed)
+    elif uncovered:
+        warnings.append(uncovered_msg)
+        check("coverage", "warn", uncovered_msg)
     else:
         check("coverage", "ok",
               f"requirement coverage {eval_info.get('requirement_coverage', 'n/a')}")
@@ -2811,7 +2869,7 @@ def cmd_gate_pr(_args: argparse.Namespace) -> None:
     # allows iff at least one candidate is structurally valid.
     for candidate in CHAIN_DIR.glob("*.rpack"):
         try:
-            data = json.loads(candidate.read_text(encoding="utf-8"))
+            data = json.loads(candidate.read_text(encoding="utf-8-sig"))
         except Exception:
             # Any failure — unreadable, invalid JSON, or RecursionError on
             # deeply nested input — means this candidate is not a usable bundle.

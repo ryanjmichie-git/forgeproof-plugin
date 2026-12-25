@@ -949,6 +949,21 @@ class TestCmdGatePr:
         event = {"tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}}
         assert self._run_gate(event) == 0
 
+    def test_gate_accepts_bom_prefixed_bundle(self, tmp_chain_dir, capsys):
+        """verify reads a bundle through a UTF-8 byte-order mark, so the gate
+        must too: a valid bundle behind EF BB BF is still a bundle (v1.4.0
+        blocked it). The mark in front of anything else changes nothing."""
+        event = {"tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}}
+        rpack = tmp_chain_dir / "issue-996.rpack"
+        rpack.write_bytes(
+            b"\xef\xbb\xbf" + (FIXTURE_V130 / "issue-996.rpack").read_bytes())
+        assert self._run_gate(event) == 0
+        assert capsys.readouterr().out == ""
+        for garbage in (b"not a signed bundle", b"{}", b"\xef\xbb\xbf{}"):
+            rpack.write_bytes(b"\xef\xbb\xbf" + garbage)
+            assert self._run_gate(event) == 2
+            assert "BLOCK" in capsys.readouterr().err
+
     def test_blocks_on_deeply_nested_bundle(self, tmp_chain_dir, capsys):
         """A deeply nested .rpack makes json.loads raise RecursionError. The
         gate must swallow it and fail CLOSED (exit 2), never crash to a
@@ -5866,3 +5881,381 @@ class TestVerifyConfinement:
                             lambda path: os.path.basename(path) == "loop")
             patched.setattr(os, "readlink", lambda path: "loop")
             assert fp._confined(roots, proj / "loop", Path("loop")) is False
+
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: clean errors (PLAN_v1.4.1.md D4, Appendix D)
+# ---------------------------------------------------------------------------
+
+_MD_FAILED = "## \u274c VERIFICATION FAILED"
+_MD_TAMPER = "## \u274c TAMPER DETECTED"
+_CHECK_NAMES = ["format", "root_digest", "signature", "chain_hash",
+                "chain_linkage", "artifacts", "coverage",
+                "attestation", "attestation_signature", "attestation_subjects"]
+_NOT_UTF8 = "forgeproof: error: bundle is not UTF-8 text ("
+_CHAIN_MISMATCH = ("Chain hash mismatch: chain file has been modified since "
+                   "bundle was signed")
+_CHAIN_UNDECODABLE = "chain file is not decodable text"
+_MALFORMED = {
+    "version": "Bundle malformed: version is an array or object",
+    "artifacts": "Bundle malformed: artifacts is not an array",
+    "entry": "Bundle malformed: artifact entry 0 is not an object",
+    "path": "Bundle malformed: artifact entry 0 has no string path",
+    "sha256": "Bundle malformed: artifact entry 0 has no sha256",
+    "evaluation": "Bundle malformed: evaluation is not an object",
+    "uncovered": ("Bundle malformed: evaluation.uncovered_requirements is "
+                  "not a list of strings"),
+}
+
+
+def _member(key: str, value):
+    return lambda bundle: bundle.update({key: value})
+
+
+def _uncovered(value):
+    return lambda bundle: bundle["evaluation"].update(
+        uncovered_requirements=value)
+
+
+def _one_entry(**entry):
+    return _member("artifacts", [{"operation": "create", **entry}])
+
+
+# Appendix D, unreadable document: what is done to the bundle's bytes.
+_UNDECODABLE_BUNDLES = {
+    "UTF-16 with BOM": lambda raw: raw.decode("utf-8").encode("utf-16"),
+    "UTF-32 with BOM": lambda raw: raw.decode("utf-8").encode("utf-32"),
+    "stray 0xFF": lambda raw: raw.replace(b"Anchor test", b"Anchor \xff test", 1),
+    "cp1252 0xE9": lambda raw: raw.replace(b"Anchor test", b"Anchor t\xe9st", 1),
+}
+
+# Appendix D, malformed member: (row, change to the bundle, key of the one
+# error in _MALFORMED, the check row that fails).
+_MALFORMED_ROWS = [
+    ('version ["1.1.0"]', _member("version", ["1.1.0"]), "version", "format"),
+    ('version {"a": 1}', _member("version", {"a": 1}), "version", "format"),
+    ('artifacts "x"', _member("artifacts", "x"), "artifacts", "artifacts"),
+    ("artifacts 5", _member("artifacts", 5), "artifacts", "artifacts"),
+    ("artifacts null", _member("artifacts", None), "artifacts", "artifacts"),
+    ('artifacts {"a": 1}', _member("artifacts", {"a": 1}), "artifacts", "artifacts"),
+    ("artifact entry 5", _member("artifacts", [5]), "entry", "artifacts"),
+    ('artifact entry "x"', _member("artifacts", ["x"]), "entry", "artifacts"),
+    ("artifact entry null", _member("artifacts", [None]), "entry", "artifacts"),
+    ("artifact entry without path", _one_entry(sha256="0" * 64), "path", "artifacts"),
+    ("artifact entry path 5", _one_entry(path=5, sha256="0" * 64), "path", "artifacts"),
+    ("no sha256, regular file present", _one_entry(path="src/anchored.py"),
+     "sha256", "artifacts"),
+    ("evaluation []", _member("evaluation", []), "evaluation", "coverage"),
+    ("uncovered_requirements [1]", _uncovered([1]), "uncovered", "coverage"),
+]
+
+
+def _locale_codec(monkeypatch, codec: str) -> None:
+    """Make every read_text() that names no encoding decode with `codec`, as
+    it does on a machine whose locale codec that is."""
+    real = Path.read_text
+
+    def read_text(self, encoding=None, *args, **kwargs):
+        return real(self, encoding or codec, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+class TestCleanErrors:
+    """Every input on which v1.4.0's verify died of an uncaught exception
+    (PLAN_v1.4.1.md Appendix D; the ssh-keygen row belongs to another phase)
+    gets a clean error and keeps exit code 1. A document that cannot be read
+    dies with a message and no stdout; a document that parses but has a
+    malformed member gets the whole verdict with one error that is not
+    tamper-class. Inputs v1.4.0 answered without a traceback keep their
+    answer."""
+
+    def _deploy(self, tmp_path, monkeypatch) -> "tuple[Path, Path]":
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        monkeypatch.chdir(proj)
+        return proj, rpack
+
+    def _cli(self, proj: Path) -> "subprocess.CompletedProcess":
+        """The same input through the real command line: the exit code and
+        the absence of a traceback are properties of the process."""
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+             ".forgeproof/issue-1.rpack"], cwd=proj, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert r.returncode == 1, r.stderr
+        assert "Traceback" not in r.stderr
+        return r
+
+    @pytest.mark.parametrize("row", list(_UNDECODABLE_BUNDLES))
+    def test_undecodable_bundle_dies_with_a_message(
+            self, tmp_path, monkeypatch, capsys, row):
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        raw = rpack.read_bytes()
+        rpack.write_bytes(_UNDECODABLE_BUNDLES[row](raw))
+        assert rpack.read_bytes() != raw
+        for code, out, err in _verify_four_modes(["--rpack", str(rpack)], capsys):
+            assert (code, out) == (1, "")
+            assert err.startswith(_NOT_UTF8) and err.count("\n") == 1, err
+            assert "Traceback" not in err
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in err] == []
+        r = self._cli(proj)
+        assert r.stdout == "" and r.stderr.startswith(_NOT_UTF8)
+
+    @pytest.mark.parametrize("change,message,failing", [
+        pytest.param(*row[1:], id=row[0]) for row in _MALFORMED_ROWS])
+    def test_malformed_member_gets_a_verdict(
+            self, tmp_path, monkeypatch, capsys, change, message, failing):
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        _resign(rpack, change)
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        assert all("Traceback" not in err for _, _, err in verdicts)
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert list(output)[:7] == TestVerifyContract.LEGACY_KEYS
+            assert [c["name"] for c in output["checks"]] == _CHECK_NAMES
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                False, [_MALFORMED[message]], [])
+            row = next(c for c in output["checks"] if c["name"] == failing)
+            assert (row["status"], row["detail"]) == ("fail", _MALFORMED[message])
+            if failing == "artifacts":
+                assert [output[k] for k in (
+                    "artifacts_checked", "artifacts_missing",
+                    "artifacts_tampered")] == [0, 0, 0]
+            if message == "evaluation":
+                assert (output["evaluation_status"],
+                        output["bundle"]["evaluation_status"]) == (
+                            "unknown", "unknown")
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_FAILED
+            assert "TAMPER" not in out
+        assert json.loads(self._cli(proj).stdout)["errors"] == [_MALFORMED[message]]
+
+    def _assert_chain_undecodable(self, verdicts) -> None:
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        assert all("Traceback" not in err for _, _, err in verdicts)
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert list(output)[:7] == TestVerifyContract.LEGACY_KEYS
+            assert [c["name"] for c in output["checks"]] == _CHECK_NAMES
+            # The existing error, once, whichever read met the bad byte.
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                False, [_CHAIN_MISMATCH], [])
+            checks = {c["name"]: (c["status"], c["detail"])
+                      for c in output["checks"]}
+            assert checks["chain_hash"] == (
+                "fail", "chain file has been modified since bundle was signed")
+            assert checks["chain_linkage"] == ("fail", _CHAIN_UNDECODABLE)
+            assert output["bundle"]["chain_length"] is None
+            assert output["artifacts_checked"] == 1
+        for _, out, _ in verdicts[2:]:
+            # The reused error is tamper-class, as it is for any chain file
+            # that no longer matches the sealed hash.
+            assert out.splitlines()[0] == _MD_TAMPER
+            assert f"| chain_linkage | fail | {_CHAIN_UNDECODABLE} |" in out
+            assert "### Provenance timeline" not in out
+
+    @pytest.mark.parametrize("byte", [b"\x81", b"\xff"], ids=["0x81", "0xFF"])
+    @pytest.mark.parametrize("codec", [None, "cp1252", "utf-8"])
+    def test_undecodable_chain_file_gets_a_verdict(
+            self, tmp_path, monkeypatch, capsys, byte, codec):
+        """verify reads the chain file twice: under the locale codec for the
+        hash, then as UTF-8 for the blocks. cp1252 decodes 0xFF and not 0x81;
+        UTF-8 decodes neither. So both reads are driven on every platform by
+        naming the locale codec (None: this machine's own)."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        chain = proj / ".forgeproof" / "chain-1.json"
+        raw = chain.read_bytes()
+        chain.write_bytes(raw.replace(b"Anchor test", b"Anchor " + byte + b" test", 1))
+        assert chain.read_bytes() != raw
+        if codec:
+            _locale_codec(monkeypatch, codec)
+        self._assert_chain_undecodable(
+            _verify_four_modes(["--rpack", str(rpack)], capsys))
+        if not codec:
+            self._cli(proj)
+
+    def test_chain_file_only_the_locale_codec_decodes_is_one_mismatch(
+            self, tmp_path, monkeypatch, capsys):
+        """A bundle can seal the hash of the text the locale codec makes of
+        an undecodable chain file. The first read then finds nothing wrong
+        and the second cannot decode the file: still one mismatch error, and
+        never a chain_hash row that says ok."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        chain = proj / ".forgeproof" / "chain-1.json"
+        chain.write_bytes(chain.read_bytes().replace(
+            b"Anchor test", b"Anchor \xff test", 1))
+        _locale_codec(monkeypatch, "cp1252")
+        _resign(rpack, _member("chain_hash", fp.sha256_hex(chain.read_text())))
+        self._assert_chain_undecodable(
+            _verify_four_modes(["--rpack", str(rpack)], capsys))
+
+    def test_read_json_file_dies_on_undecodable_bytes(self, tmp_path, capsys):
+        """The shared reader serves every chain and bundle load: bytes that
+        are not UTF-8 are a message and exit 1, as invalid JSON already is."""
+        path = tmp_path / "chain-5.json"
+        path.write_bytes(b"[\xff]")
+        with pytest.raises(SystemExit) as exc_info:
+            fp.read_json_file(path, "chain for issue 5")
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith(
+            f"forgeproof: error: chain for issue 5 is not UTF-8 text ({path}): ")
+
+    def test_clean_errors_leave_neighbours_unchanged(
+            self, tmp_path, monkeypatch, capsys):
+        """The inputs beside the crash rows, which v1.4.0 answered without a
+        traceback (PLAN_v1.4.1.md E9), keep that answer: same exit code,
+        errors, warnings and counters, lenient and strict."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        (proj / "src" / "adir").mkdir()
+        sha = "0" * 64
+        unknown = "Unknown bundle version: 5 (known: 1.0.0, 1.1.0)"
+        no_chain = ("Chain file not found (None). Cannot verify chain integrity. "
+                    "This is normal if verifying a bundle from another repository.")
+        nul = "Artifact not found: src/a\x00b"
+        absent = "Artifact not found: src/absent.py"
+        # (change, errors, warnings, errors under --strict, warnings under
+        # --strict, [checked, missing, tampered])
+        rows = [
+            (_member("version", 5), [], [unknown], [], [unknown], [1, 0, 0]),
+            (_member("artifacts", {}), [], [], [], [], [0, 0, 0]),
+            (_member("artifacts", ""), [], [], [], [], [0, 0, 0]),
+            (_one_entry(path="src/a\x00b", sha256=sha),
+             [], [nul], ["[strict] " + nul], [], [0, 1, 0]),
+            (_one_entry(path="", sha256=sha),
+             ["Artifact is not a file: "], [], ["Artifact is not a file: "], [],
+             [0, 0, 1]),
+            (_one_entry(path="src/absent.py"),
+             [], [absent], ["[strict] " + absent], [], [0, 1, 0]),
+            (_one_entry(path="src/adir"),
+             ["Artifact is not a file: src/adir"], [],
+             ["Artifact is not a file: src/adir"], [], [0, 0, 1]),
+            (_one_entry(path="src/anchored.py", sha256=5),
+             ["Artifact tampered: src/anchored.py hash mismatch"], [],
+             ["Artifact tampered: src/anchored.py hash mismatch"], [], [1, 0, 1]),
+            (_member("issue", [1]),
+             [], [no_chain], ["[strict] " + no_chain], [], [1, 0, 0]),
+            (_uncovered("ab"), [], ["Uncovered requirements: a, b"],
+             [], ["Uncovered requirements: a, b"], [1, 0, 0]),
+            (_uncovered({"REQ-2": 1}), [], ["Uncovered requirements: REQ-2"],
+             [], ["Uncovered requirements: REQ-2"], [1, 0, 0]),
+        ]
+        pristine = rpack.read_bytes()
+
+        def answers() -> list:
+            found = []
+            for code, out, err in _verify_four_modes(
+                    ["--rpack", str(rpack)], capsys)[:2]:
+                assert "Traceback" not in err
+                output = json.loads(out)
+                found.append((code, output["errors"], output["warnings"],
+                              [output[k] for k in (
+                                  "artifacts_checked", "artifacts_missing",
+                                  "artifacts_tampered")]))
+            return found
+
+        for i, (change, errors, warnings, strict_errors, strict_warnings,
+                counters) in enumerate(rows):
+            rpack.write_bytes(pristine)
+            _resign(rpack, change)
+            assert answers() == [
+                (1 if errors else 0, errors, warnings, counters),
+                (1 if strict_errors else 0, strict_errors, strict_warnings,
+                 counters)], i
+
+        # No sha256 and a file that cannot be read: still "unreadable", since
+        # the digest is only missed once there is one to compare it with.
+        rpack.write_bytes(pristine)
+        _resign(rpack, _one_entry(path="src/anchored.py"))
+        with monkeypatch.context() as patched:
+            def locked(path):
+                raise OSError("locked")
+            patched.setattr(fp, "sha256_file", locked)
+            unreadable = ["Artifact unreadable: src/anchored.py (locked)"]
+            assert answers() == [(1, unreadable, [], [0, 0, 1])] * 2
+
+    def test_malformed_entry_adds_to_no_counter(
+            self, tmp_path, monkeypatch, capsys):
+        """checked, missing and tampered count the well-formed entries that
+        were looked at. A malformed entry is none of the three."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        (proj / "src" / "adir").mkdir()
+        sha = "0" * 64
+        _resign(rpack, lambda b: b.update(artifacts=[
+            5,
+            b["artifacts"][0],
+            {"operation": "create", "sha256": sha},
+            {"path": "src/absent.py", "operation": "create", "sha256": sha},
+            {"path": "src/adir", "operation": "create", "sha256": sha},
+            {"path": "src/anchored.py", "operation": "create"}]))
+        malformed = ["Bundle malformed: artifact entry 0 is not an object",
+                     "Bundle malformed: artifact entry 2 has no string path",
+                     "Bundle malformed: artifact entry 5 has no sha256"]
+        json_lenient, json_strict, md_lenient, _ = _verify_four_modes(
+            ["--rpack", str(rpack)], capsys)
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (json_lenient[0], json_strict[0]) == (1, 1)
+        assert lenient["errors"] == [
+            malformed[0], malformed[1], "Artifact is not a file: src/adir",
+            malformed[2]]
+        assert lenient["warnings"] == ["Artifact not found: src/absent.py"]
+        assert strict["errors"] == [
+            malformed[0], malformed[1],
+            "[strict] Artifact not found: src/absent.py",
+            "Artifact is not a file: src/adir", malformed[2]]
+        for output in (lenient, strict):
+            assert [output[k] for k in (
+                "artifacts_checked", "artifacts_missing",
+                "artifacts_tampered")] == [1, 1, 1]
+            row = next(c for c in output["checks"] if c["name"] == "artifacts")
+            assert (row["status"], row["detail"]) == ("fail", "; ".join(malformed))
+        rows = [ln for ln in md_lenient[1].splitlines() if ln.startswith("| `")]
+        assert [ln.split(" | ")[-1].rstrip(" |") for ln in rows] == [
+            "checked", "missing", "tampered"]
+
+    def test_malformed_messages_embed_nothing_and_are_never_tamper_class(
+            self, tmp_path, monkeypatch, capsys):
+        """No new string matches a tamper marker, and none carries a value
+        from the bundle: a bundle whose malformed member spells out tamper
+        markers gets the same fixed error, and its text appears nowhere in
+        the output."""
+        for message in (*_MALFORMED.values(), _CHAIN_UNDECODABLE,
+                        "is not UTF-8 text"):
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in message] == []
+
+        hostile = "Artifact tampered: hash mismatch, prev_hash, Chain hash mismatch"
+        assert [m for m in fp.TAMPER_ERROR_MARKERS if m in hostile]
+        rows = [
+            (_member("version", [hostile]), "version", "format"),
+            (_member("version", {hostile: hostile}), "version", "format"),
+            (_member("artifacts", hostile), "artifacts", "artifacts"),
+            (_member("artifacts", {hostile: hostile}), "artifacts", "artifacts"),
+            (_member("artifacts", [hostile]), "entry", "artifacts"),
+            (_member("artifacts", [[hostile]]), "entry", "artifacts"),
+            (_one_entry(path=[hostile], sha256=hostile), "path", "artifacts"),
+            (_one_entry(sha256=hostile, note=hostile), "path", "artifacts"),
+            (_one_entry(path="src/anchored.py", note=hostile), "sha256", "artifacts"),
+            (_member("evaluation", hostile), "evaluation", "coverage"),
+            (_member("evaluation", [hostile]), "evaluation", "coverage"),
+            (_uncovered([[hostile]]), "uncovered", "coverage"),
+            (_uncovered([hostile, 1]), "uncovered", "coverage"),
+        ]
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        pristine = rpack.read_bytes()
+        for i, (change, message, failing) in enumerate(rows):
+            rpack.write_bytes(pristine)
+            _resign(rpack, change)
+            verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            assert [v[0] for v in verdicts] == [1, 1, 1, 1], i
+            for _, out, err in verdicts:
+                assert hostile not in out + err, i
+            for _, out, _ in verdicts[:2]:
+                output = json.loads(out)
+                assert output["errors"] == [_MALFORMED[message]], i
+                row = next(c for c in output["checks"] if c["name"] == failing)
+                assert row["detail"] == _MALFORMED[message], i
+            for _, out, _ in verdicts[2:]:
+                assert out.splitlines()[0] == _MD_FAILED, i
