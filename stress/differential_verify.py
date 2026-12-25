@@ -397,9 +397,9 @@ def expect_chain_undecodable() -> Expectation:
         if fmt == "json":
             v = _verdict(problems, out)
             if v is not None:
-                errors = v.get("errors")
-                if not isinstance(errors, list) or CHAIN_MISMATCH not in errors:
-                    problems.append(f"errors lack {CHAIN_MISMATCH!r}")
+                _eq(problems, "errors", v.get("errors"), [CHAIN_MISMATCH])
+                _eq(problems, "chain_hash check",
+                    _check(v, "chain_hash").get("status"), "fail")
                 row = _check(v, "chain_linkage")
                 _eq(problems, "chain_linkage check",
                     [row.get("status"), row.get("detail")], ["fail", detail])
@@ -463,8 +463,11 @@ class Corpus:
         self.elsewhere.mkdir()
         self.keydir = root / "key"
         self.keydir.mkdir()
-        tool(["ssh-keygen", "-t", "ed25519", "-f", str(self.keydir / "id"),
-              "-N", "", "-q", "-C", "forgeproof-differential"])
+        # "id" seals the re-signed cases; "other" signs for a key the bundle
+        # does not name.
+        for key in ("id", "other"):
+            tool(["ssh-keygen", "-t", "ed25519", "-f", str(self.keydir / key),
+                  "-N", "", "-q", "-C", "forgeproof-differential"])
         self.public_key = (self.keydir / "id.pub").read_text(
             encoding="utf-8").strip()
         self.frozen_fixtures()
@@ -495,25 +498,30 @@ class Corpus:
                       f"{'junction' if os.name == 'nt' else 'symbolic link'} here")
         print(f"skipped: {name} ({why})", flush=True)
 
+    def sign(self, digest: str, key: str = "id") -> str:
+        """`ssh-keygen -Y sign -n forgeproof` over the digest string, stripped."""
+        message = self.keydir / "digest"
+        message.write_text(digest, encoding="ascii")
+        tool(["ssh-keygen", "-Y", "sign", "-f", str(self.keydir / key),
+              "-n", "forgeproof", str(message)])
+        signature = self.keydir / "digest.sig"
+        armor = signature.read_text(encoding="ascii").strip()
+        signature.unlink()
+        return armor
+
     def seal(self, bundle: dict) -> bytes:
         """Sign with the harness key and drop the attestation, so no other
         check interferes. Mirrors cmd_finalize: public_key is set first, the
         root digest is sha256 over canonical_json of everything except
-        root_digest and signature, and the signature is `ssh-keygen -Y sign
-        -n forgeproof` over that digest string, stripped."""
+        root_digest and signature, and the signature is over that digest
+        string."""
         for key in ("attestation", "root_digest", "signature"):
             bundle.pop(key, None)
         bundle["public_key"] = self.public_key
         digest = sha256_bytes(json.dumps(
             bundle, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-        message = self.keydir / "digest"
-        message.write_text(digest, encoding="ascii")
-        tool(["ssh-keygen", "-Y", "sign", "-f", str(self.keydir / "id"),
-              "-n", "forgeproof", str(message)])
-        signature = self.keydir / "digest.sig"
         bundle["root_digest"] = digest
-        bundle["signature"] = signature.read_text(encoding="ascii").strip()
-        signature.unlink()
+        bundle["signature"] = self.sign(digest)
         return json.dumps(bundle, indent=2).encode("utf-8")
 
     def template(self, slug: str,
@@ -709,6 +717,12 @@ class Corpus:
             "artifact missing": lambda proj: (proj / TEMPLATE_ARTIFACT).unlink(),
             "chain missing": lambda proj: (proj / TEMPLATE_CHAIN).unlink(),
             "directory at the artifact path": directory_at_artifact,
+            # Two signatures a working ssh-keygen rejects: the verdict is
+            # v1.4.0's, never "not checked".
+            "signature by another key": edit_bundle(
+                lambda b: b.update(signature=self.sign(b["root_digest"], "other"))),
+            "signature behind a leading space": edit_bundle(
+                lambda b: b.update(signature=" " + b["signature"])),
         }
         for i, (label, edit) in enumerate(edits.items()):
             self.verify(f"evidence: {label}", TEMPLATE_L1,
@@ -726,6 +740,7 @@ class Corpus:
             'version "9.9.9"': member("version", "9.9.9"),
             "version 5": member("version", 5),
             "artifacts {}": member("artifacts", {}),
+            'artifacts ""': member("artifacts", ""),
             "NUL in path": artifact_path("src/a\x00b"),
             "empty path": artifact_path(""),
             "no sha256, file absent": member(
@@ -771,6 +786,15 @@ class Corpus:
             ("X5 ../../outside, digest mismatches", b"other bytes\n"),
             ("X5 ../../outside, absent", None),
         ])
+
+        # The entry has no sha256 and a file is at the outside path: v1.4.0
+        # died of KeyError (exit 1). Not opened, so as X1 (Step 0b decision 10).
+        outside = self.outside_file("x-no-sha256")
+        self.verify("X16 absolute outside, no sha256, file present", TEMPLATE_L1,
+                    self.template("x-no-sha256", lambda bundle, proj: bundle.update(
+                        artifacts=[{"path": outside.as_posix(),
+                                    "operation": "modify"}])),
+                    expect=expect_artifact_outside(outside.as_posix()))
 
         # RQ4 case (iii): the root is canonical, the recorded absolute path
         # reaches a file inside the project through an alias of a parent.

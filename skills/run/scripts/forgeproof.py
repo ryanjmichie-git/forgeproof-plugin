@@ -223,6 +223,10 @@ _SSHSIG_PROBE_SIGNATURE = (
     "ZWQyNTUxOQAAAEAbHU11U48IXUptfJAYQx/Mppbmmam1D+o1V2TYenYoXw7UIRl1ewqQTK\n"
     "+wbItHg1AyoPUUeHGUx9kDasdfAaUG\n"
     "-----END SSH SIGNATURE-----")
+# The probe ran and ssh-keygen refused the known answer: the one outcome that
+# says this ssh-keygen cannot do `-Y verify`.
+_SSHSIG_PROBE_REFUSED = ("ssh-keygen found but `-Y verify` failed; ForgeProof "
+                         "needs OpenSSH 8.1 or later")
 
 
 def sshsig_supported() -> tuple[bool, str]:
@@ -232,13 +236,14 @@ def sshsig_supported() -> tuple[bool, str]:
     try:
         ok = verify_signature(_SSHSIG_PROBE_MESSAGE, _SSHSIG_PROBE_SIGNATURE,
                               _SSHSIG_PROBE_PUBLIC_KEY, timeout=10)
-    except FileNotFoundError:
-        return False, "ssh-keygen not found"
     except subprocess.TimeoutExpired:
         return False, "ssh-keygen -Y verify did not finish within 10 seconds"
+    except OSError:
+        if shutil.which("ssh-keygen") is None:
+            return False, "ssh-keygen not found"
+        return False, "ssh-keygen could not be started"
     if not ok:
-        return False, ("ssh-keygen found but `-Y verify` failed; ForgeProof "
-                       "needs OpenSSH 8.1 or later")
+        return False, _SSHSIG_PROBE_REFUSED
     return True, "ssh-keygen -Y verify works"
 
 
@@ -2089,16 +2094,20 @@ def cmd_verify(args: argparse.Namespace) -> None:
         # Only a working ssh-keygen that rejects the signature is evidence of
         # tampering. None on PATH, or one without -Y (before OpenSSH 8.1),
         # means the signature was not checked; the capability probe runs
-        # only after ssh-keygen was asked and said no.
+        # only after ssh-keygen was asked and said no, and only a probe that
+        # ran and was refused changes the answer (one that stalled or could
+        # not be started says nothing about -Y).
         sig_ok = False
         sig_failed = "Ed25519 signature verification FAILED"
         if isinstance(stored_digest, str):
             try:
                 sig_ok = verify_signature(stored_digest, stored_signature, public_key)
-                if not sig_ok and not sshsig_supported()[0]:
+                if not sig_ok and sshsig_supported() == (False, _SSHSIG_PROBE_REFUSED):
                     sig_failed = ("Signature not checked: this ssh-keygen does not "
                                   "support -Y verify (OpenSSH 8.1+ required)")
             except FileNotFoundError:
+                if shutil.which("ssh-keygen") is not None:
+                    raise
                 sig_failed = ("Signature not checked: ssh-keygen not found "
                               "(OpenSSH 8.1+ required)")
         if not sig_ok:
@@ -2166,7 +2175,10 @@ def cmd_verify(args: argparse.Namespace) -> None:
     if chain_found:
         try:
             chain_text = chain_file.read_text()
-            chain_file.read_text(encoding="utf-8-sig")  # step 5's read
+            try:
+                chain_file.read_text(encoding="utf-8-sig")  # step 5's read
+            except OSError:
+                pass  # step 5 reads it again and reports it
         except UnicodeDecodeError:
             chain_decodable = False
     if not chain_decodable:

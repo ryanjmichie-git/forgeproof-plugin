@@ -216,11 +216,17 @@ class TestCmdPreflight:
         and `sshkeygen(cmd, kwargs)` stands in for ssh-keygen. Returns the
         exit code, the printed output, the ssh-keygen entry, and each
         ssh-keygen call as subprocess.run received it: (argv, kwargs, text of
-        the allowed-signers file, text of the signature file)."""
+        the allowed-signers file, text of the signature file). An ssh-keygen
+        started any other way (subprocess.Popen, subprocess.call), under
+        whatever spelling, fails the test."""
         spawned = []
+        elsewhere = []
+
+        def is_sshkeygen(cmd) -> bool:
+            return Path(str(cmd[0])).name.lower() in ("ssh-keygen", "ssh-keygen.exe")
 
         def fake_subprocess_run(cmd, **kwargs):
-            if cmd[0] != "ssh-keygen":
+            if not is_sshkeygen(cmd):
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout="gh version 2.0.0\n", stderr="")
             files = [Path(cmd[i]).read_text() if len(cmd) > i else None
@@ -228,12 +234,20 @@ class TestCmdPreflight:
             spawned.append((list(cmd), kwargs, *files))
             return sshkeygen(cmd, kwargs)
 
+        def other_spawn(cmd, *args, **kwargs):
+            elsewhere.append(list(cmd))
+            return MagicMock(returncode=0)
+
         monkeypatch.setattr(fp.subprocess, "run", fake_subprocess_run)
+        monkeypatch.setattr(fp.subprocess, "Popen", other_spawn)
+        monkeypatch.setattr(fp.subprocess, "call", other_spawn)
         monkeypatch.setattr(
             fp.shutil, "which", lambda name: (
                 f"/usr/bin/{name}" if found or name != "ssh-keygen" else None))
         with pytest.raises(SystemExit) as exc_info:
             fp.cmd_preflight(MagicMock())
+        assert [cmd for cmd in elsewhere if is_sshkeygen(cmd)] == []
+        assert all(argv[0] == "ssh-keygen" for argv, *_ in spawned)
         out = json.loads(capsys.readouterr().out)
         [entry] = [c for c in out["checks"] if c["dependency"] == "ssh-keygen"]
         return exc_info.value.code, out, entry, spawned
@@ -308,7 +322,59 @@ class TestCmdPreflight:
             raise FileNotFoundError(2, "No such file or directory", cmd[0])
 
         monkeypatch.setattr(fp.subprocess, "run", gone)
+        monkeypatch.setattr(fp.shutil, "which", lambda name: None)
         assert fp.sshsig_supported() == (False, "ssh-keygen not found")
+
+    def test_sshsig_supported_says_not_found_only_when_not_on_path(
+            self, monkeypatch):
+        """FileNotFoundError has other causes (the temp directory is gone):
+        with an ssh-keygen on PATH the probe does not blame its absence."""
+        def no_temp(*args, **kwargs):
+            raise FileNotFoundError(2, "No usable temporary directory found")
+
+        monkeypatch.setattr(fp.tempfile, "TemporaryDirectory", no_temp)
+        monkeypatch.setattr(fp.shutil, "which", lambda name: f"/usr/bin/{name}")
+        assert fp.sshsig_supported() == (False, "ssh-keygen could not be started")
+
+    @pytest.mark.parametrize("error", [
+        OSError(8, "Exec format error"),
+        OSError(22, "%1 is not a valid Win32 application", None, 193),
+        PermissionError(13, "Permission denied")], ids=["ENOEXEC", "WinError 193",
+                                                        "EACCES"])
+    def test_preflight_reports_an_unstartable_sshkeygen(
+            self, capsys, monkeypatch, error):
+        """A file named ssh-keygen that the system cannot start (empty, wrong
+        format, a directory) is a failed check, as it was a passed one in
+        v1.4.0: the report is printed either way."""
+        def unstartable(cmd, kwargs):
+            raise error
+
+        code, out, entry, spawned = self._preflight(
+            capsys, monkeypatch, unstartable)
+        assert code == 1 and out["ok"] is False
+        assert entry == {"dependency": "ssh-keygen", "ok": False,
+                         "detail": "ssh-keygen could not be started",
+                         "install": _SSHKEYGEN_INSTALL}
+        assert len(spawned) == 1
+
+    def test_preflight_with_an_empty_file_named_sshkeygen_prints_json(
+            self, tmp_path):
+        """The same through the real command line, on every platform: an
+        empty file named ssh-keygen (ssh-keygen.exe on Windows), alone on
+        PATH. v1.4.0 printed its report here."""
+        name = "ssh-keygen.exe" if os.name == "nt" else "ssh-keygen"
+        (tmp_path / name).write_bytes(b"")
+        (tmp_path / name).chmod(0o755)
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "preflight"], cwd=tmp_path,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60,
+            env=dict(os.environ, PATH=str(tmp_path)))
+        assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+        [entry] = [c for c in json.loads(r.stdout)["checks"]
+                   if c["dependency"] == "ssh-keygen"]
+        assert (entry["ok"], entry["detail"]) == (
+            False, "ssh-keygen could not be started")
 
     def test_probe_constants_verify(self):
         """The known answer itself, on this machine's real ssh-keygen: the
@@ -6319,6 +6385,78 @@ class TestCleanErrors:
         assert [ln.split(" | ")[-1].rstrip(" |") for ln in rows] == [
             "checked", "missing", "tampered"]
 
+    def test_artifacts_row_names_the_first_three_malformed_entries(
+            self, tmp_path, monkeypatch, capsys):
+        """Every malformed entry is an error; the `artifacts` row's detail
+        stops at three, as the chain_linkage row's does."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        _resign(rpack, lambda b: b.update(
+            artifacts=[5, "x", None, 7, b["artifacts"][0]]))
+        malformed = [f"Bundle malformed: artifact entry {i} is not an object"
+                     for i in range(4)]
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)], capsys)[:2]:
+            output = json.loads(out)
+            assert code == 1 and output["errors"] == malformed
+            row = next(c for c in output["checks"] if c["name"] == "artifacts")
+            assert (row["status"], row["detail"]) == (
+                "fail", "; ".join(malformed[:3]))
+            assert [output[k] for k in (
+                "artifacts_checked", "artifacts_missing",
+                "artifacts_tampered")] == [1, 0, 0]
+
+    def test_malformed_artifacts_on_an_attested_bundle_also_fail_the_subjects(
+            self, tmp_path, monkeypatch, capsys):
+        """With the attestation left in place, the signed statement still
+        names the artifact the malformed member no longer lists. The subject
+        check says so, and that error is tamper-class: such a bundle reads
+        TAMPER DETECTED, not VERIFICATION FAILED (PLAN_v1.4.1.md Step 0b
+        decision 10)."""
+        proj, rpack = _attested_deploy(tmp_path)
+        monkeypatch.chdir(proj)
+        _resign(rpack, _member("artifacts", 5))
+        subjects = "Attestation subjects do not match the bundle's artifacts"
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert output["errors"] == [_MALFORMED["artifacts"], subjects]
+            checks = {c["name"]: c["status"] for c in output["checks"]}
+            assert [name for name, status in checks.items() if status != "ok"] == [
+                "artifacts", "attestation_subjects"]
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_TAMPER
+
+    @pytest.mark.parametrize("lasting", [True, False], ids=["every time", "once"])
+    def test_chain_file_unreadable_on_the_utf8_look(
+            self, tmp_path, monkeypatch, capsys, lasting):
+        """verify looks at the chain file as UTF-8 before it loads it. A file
+        that cannot be read at that moment is left to the load that follows,
+        which reports it as v1.4.0 did ("cannot read chain ...", exit 1, no
+        traceback), or succeeds if the refusal has passed."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        real = Path.read_text
+        refused = []
+
+        def read_text(self, encoding=None, *args, **kwargs):
+            if (self.name == "chain-1.json" and encoding == "utf-8-sig"
+                    and (lasting or not refused)):
+                refused.append(self)
+                raise PermissionError(13, "Permission denied")
+            return real(self, encoding, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", read_text)
+        args = fp.build_parser().parse_args(["verify", "--rpack", str(rpack)])
+        with pytest.raises(SystemExit) as exc_info:
+            fp.cmd_verify(args)
+        captured = capsys.readouterr()
+        if lasting:
+            assert (exc_info.value.code, captured.out) == (1, "")
+            assert "forgeproof: error: cannot read chain for issue 1 (" in captured.err
+            assert len(refused) == 2
+        else:
+            assert exc_info.value.code == 0
+            assert json.loads(captured.out)["errors"] == []
+            assert len(refused) == 1
+
     def test_malformed_messages_embed_nothing_and_are_never_tamper_class(
             self, tmp_path, monkeypatch, capsys):
         """No new string matches a tamper marker, and none carries a value
@@ -6380,7 +6518,8 @@ _NO_DASH_Y = ("unknown option -- Y\n"
 
 def _sshkeygen_calls(monkeypatch, answer=None) -> list:
     """Record every ssh-keygen call the engine makes, as (argv, kwargs).
-    `answer(cmd)` stands in for the process; with None the real one runs."""
+    `answer(cmd, kwargs)` stands in for the process; with None the real one
+    runs."""
     real = fp.run
     calls = []
 
@@ -6388,7 +6527,7 @@ def _sshkeygen_calls(monkeypatch, answer=None) -> list:
         if cmd[0] != "ssh-keygen":
             return real(cmd, **kwargs)
         calls.append((list(cmd), kwargs))
-        return real(cmd, **kwargs) if answer is None else answer(cmd)
+        return real(cmd, **kwargs) if answer is None else answer(cmd, kwargs)
     monkeypatch.setattr(fp, "run", run)
     return calls
 
@@ -6437,9 +6576,10 @@ class TestVerifySshKeygenCapability:
         """v1.4.0 died of FileNotFoundError with nothing on stdout."""
         proj, rpack = self._deploy(tmp_path, monkeypatch)
 
-        def absent(cmd):
+        def absent(cmd, kwargs):
             raise FileNotFoundError(2, "No such file or directory", cmd[0])
         calls = _sshkeygen_calls(monkeypatch, absent)
+        monkeypatch.setattr(fp.shutil, "which", lambda name: None)
         self._assert_not_checked(
             _verify_four_modes(["--rpack", str(rpack)], capsys), _NO_SSHKEYGEN)
         # One attempt per run: nothing to probe when there is no ssh-keygen.
@@ -6456,13 +6596,90 @@ class TestVerifySshKeygenCapability:
         assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
         assert json.loads(r.stdout)["errors"] == [_NO_SSHKEYGEN]
 
+    def test_missing_temp_directory_is_not_a_missing_sshkeygen(
+            self, tmp_path, monkeypatch, capsys):
+        """FileNotFoundError with an ssh-keygen on PATH has another cause
+        (here: no temp directory to write the signature into). It is not
+        reported as "ssh-keygen not found"; it surfaces as it did in v1.4.0."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+
+        def no_temp(*args, **kwargs):
+            raise FileNotFoundError(2, "No usable temporary directory found")
+        monkeypatch.setattr(fp.tempfile, "TemporaryDirectory", no_temp)
+        args = fp.build_parser().parse_args(["verify", "--rpack", str(rpack)])
+        with pytest.raises(FileNotFoundError):
+            fp.cmd_verify(args)
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("probe", [
+        subprocess.TimeoutExpired(["ssh-keygen"], 10),
+        OSError(8, "Exec format error"),
+        FileNotFoundError(2, "No such file or directory")],
+        ids=["timed out", "could not start", "vanished"])
+    def test_probe_that_did_not_run_keeps_the_tamper_verdict(
+            self, tmp_path, monkeypatch, capsys, probe):
+        """ssh-keygen rejected the bundle's signature, and then the known-
+        answer probe stalled or could not be started. Nothing says this
+        ssh-keygen lacks -Y, so the rejection stands, as in v1.4.0. Only a
+        probe that ran and was refused turns it into "not checked"."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+
+        def answer(cmd, kwargs):
+            if kwargs["input"] == fp._SSHSIG_PROBE_MESSAGE:
+                raise probe
+            return subprocess.CompletedProcess(
+                cmd, 255, "", "Could not verify signature.\n")
+        calls = _sshkeygen_calls(monkeypatch, answer)
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert output["errors"] == [_SIG_FAILED]
+            row = next(c for c in output["checks"] if c["name"] == "signature")
+            assert (row["status"], row["detail"]) == ("fail", _SIG_FAILED)
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_TAMPER
+        assert len(calls) == 8
+
+    @pytest.mark.skipif(os.name == "nt", reason=(
+        "the wrapper is a POSIX script; a Windows process can only start "
+        "ssh-keygen.exe"))
+    def test_stalled_probe_as_a_real_process_keeps_the_tamper_verdict(
+            self, tmp_path, monkeypatch):
+        """The same with real processes: a wrapper named ssh-keygen, alone on
+        PATH, hands every call to this machine's ssh-keygen except the
+        known-answer probe, on which it sleeps. The real ssh-keygen rejects
+        the bundle's signature; ten seconds later the verdict is that
+        rejection. (This test waits out the probe's timeout.)"""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        bundle = json.loads(rpack.read_text(encoding="utf-8"))
+        bundle["signature"] = fp.sign_ed25519("0" * 64, _test_signing_key()[0])
+        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        wrapper_dir = tmp_path / "wrapper"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "ssh-keygen"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "m=$(/bin/cat)\n"
+            f'if [ "$m" = {fp._SSHSIG_PROBE_MESSAGE} ]; then exec /bin/sleep 60; fi\n'
+            f'printf %s "$m" | {shlex.quote(shutil.which("ssh-keygen"))} "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+             ".forgeproof/issue-1.rpack"], cwd=proj, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+            env=dict(os.environ, PATH=str(wrapper_dir)))
+        assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+        assert json.loads(r.stdout)["errors"] == [_SIG_FAILED]
+
     def test_verify_old_sshkeygen_is_not_tamper(
             self, tmp_path, monkeypatch, capsys):
         """v1.4.0 reported TAMPER DETECTED on a genuine bundle."""
         proj, rpack = self._deploy(tmp_path, monkeypatch)
         calls = _sshkeygen_calls(
             monkeypatch,
-            lambda cmd: subprocess.CompletedProcess(cmd, 1, "", _NO_DASH_Y))
+            lambda cmd, kwargs: subprocess.CompletedProcess(cmd, 1, "", _NO_DASH_Y))
         self._assert_not_checked(
             _verify_four_modes(["--rpack", str(rpack)], capsys), _OLD_SSHKEYGEN)
         # Per run: the bundle's signature, then the known-answer probe, which
@@ -6476,24 +6693,34 @@ class TestVerifySshKeygenCapability:
 
     def test_bad_signature_on_a_working_sshkeygen_is_still_tamper(
             self, tmp_path, monkeypatch, capsys):
-        """The real verdict is not softened: a canonical signature that this
-        machine's ssh-keygen rejects is reported exactly as in v1.4.0."""
+        """The real verdict is not softened: a signature that this machine's
+        ssh-keygen rejects is reported exactly as in v1.4.0, whether it is
+        canonical armor over another message or the bundle's own signature
+        behind a leading space."""
         proj, rpack = self._deploy(tmp_path, monkeypatch)
         bundle = json.loads(rpack.read_text(encoding="utf-8"))
-        bundle["signature"] = fp.sign_ed25519("0" * 64, _test_signing_key()[0])
-        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
-        calls = _sshkeygen_calls(monkeypatch)
-        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
-        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
-        for _, out, _ in verdicts[:2]:
-            output = json.loads(out)
-            assert output["errors"] == [_SIG_FAILED]
-            row = next(c for c in output["checks"] if c["name"] == "signature")
-            assert (row["status"], row["detail"]) == ("fail", _SIG_FAILED)
-        for _, out, _ in verdicts[2:]:
-            assert out.splitlines()[0] == _MD_TAMPER
-            assert f"| signature | fail | {_SIG_FAILED} |" in out
-        assert len(calls) == 8
+        not_canonical = ("Signature field has trailing or altered data "
+                         "(not canonical SSHSIG)")
+        shapes = [
+            (fp.sign_ed25519("0" * 64, _test_signing_key()[0]), [_SIG_FAILED]),
+            (" " + bundle["signature"], [not_canonical, _SIG_FAILED]),
+        ]
+        for signature, errors in shapes:
+            bundle["signature"] = signature
+            rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+            with monkeypatch.context() as patched:
+                calls = _sshkeygen_calls(patched)
+                verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+            for _, out, _ in verdicts[:2]:
+                output = json.loads(out)
+                assert output["errors"] == errors
+                row = next(c for c in output["checks"] if c["name"] == "signature")
+                assert (row["status"], row["detail"]) == ("fail", _SIG_FAILED)
+            for _, out, _ in verdicts[2:]:
+                assert out.splitlines()[0] == _MD_TAMPER
+                assert f"| signature | fail | {_SIG_FAILED} |" in out
+            assert len(calls) == 8
 
     def test_good_signature_spawns_no_probe(self, tmp_path, monkeypatch, capsys):
         """A working ssh-keygen and a genuine bundle: one ssh-keygen process
