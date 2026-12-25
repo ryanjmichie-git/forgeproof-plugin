@@ -42,7 +42,7 @@ from typing import Any
 CHAIN_DIR = Path(".forgeproof")
 # Mirrors .claude-plugin/plugin.json, which stays the single source of
 # version truth — a sync test fails the build if the two ever drift.
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.4.1"
 RPACK_VERSION = "1.1.0"
 # Every bundle format version ever shipped. Membership-only and append-only:
 # NEVER an ordering, and no version implies any particular key is present
