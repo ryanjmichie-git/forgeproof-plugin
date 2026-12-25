@@ -171,9 +171,12 @@ which has none of these fixes.
   `UnicodeEncodeError` traceback: exit 1 and nothing on standard output, in
   JSON, `--strict`, and markdown alike. The file is now written as UTF-8,
   and the bundle verifies (exit 0). This is a deliberate change of exit code
-  on a genuine bundle, from 1 to 0. Every bundle with such a comment
-  changes, not only a genuine one: where v1.4.0 printed the traceback,
-  `verify` now gives the verdict the same bundle gets with an ASCII comment.
+  on a genuine bundle, from 1 to 0. Every bundle with such a comment that
+  reaches the signature check changes, not only a genuine one: where v1.4.0
+  printed the traceback, `verify` now gives the verdict the same bundle gets
+  with an ASCII comment. (A bundle whose `signature` is absent, empty, or
+  not a string, or whose `root_digest` is not a string, gets its verdict
+  before that check, in v1.4.0 as now.)
   One whose artifact was modified, that is signed by another key, or whose
   content was edited reads its usual failure (exit 1); one whose chain file
   is missing verifies with one warning (exit 0, or exit 1 under `--strict`).

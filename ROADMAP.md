@@ -125,7 +125,7 @@ A security patch to the verifier, in the tradition of v1.2.1 and v1.2.2: no bund
 
 - **Path confinement:** `verify` resolves recorded artifact paths and the chain-file path only inside the project root and never opens anything outside it; an outside path is reported as not checked, a warning (an error under `--strict`), with a verdict that reveals nothing about the file system outside.
 - **Gate/verify parity:** the PR gate accepts a UTF-8 byte-order mark like `verify` does.
-- **Clean errors:** malformed or undecodable input fails with a message or a verdict, never a traceback; exit codes unchanged, apart from two cases the changelog names (a path now refused as outside, and a key comment the verifier's encoding could not encode).
+- **Clean errors:** the malformed and undecodable inputs the changelog lists fail with a message or a verdict where v1.4.0 printed a traceback; exit codes unchanged, apart from two cases the changelog names (a path now refused as outside, and a key comment the verifier's encoding could not encode).
 - **OpenSSH 8.1 floor enforced:** preflight proves `ssh-keygen -Y` works rather than only finding the binary.
 - **Schema portability:** the JSON Schema's patterns mean the same under Python's `re` as under ECMA-262.
 - **Truthful install and gate text:** the README installs from this repository's own marketplace, which tracks `main`, and says what the in-session PR gate cannot see.
