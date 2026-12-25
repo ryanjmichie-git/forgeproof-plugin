@@ -2,7 +2,7 @@
 """ForgeProof — Ed25519-signed SHA-256 hash chain provenance engine.
 
 Python 3.11+ stdlib only. No pip dependencies.
-Cryptographic signing via ssh-keygen (OpenSSH 8.0+).
+Cryptographic signing via ssh-keygen (OpenSSH 8.1+).
 
 Subcommands:
     preflight   Check core dependencies (gh, ssh-keygen, python)
@@ -182,7 +182,8 @@ def sign_ed25519(message: str, key_path: Path) -> str:
         data_path.unlink(missing_ok=True)
 
 
-def verify_signature(message: str, signature: str, public_key: str) -> bool:
+def verify_signature(message: str, signature: str, public_key: str,
+                     timeout: float | None = None) -> bool:
     """Verify an ssh-keygen signature against a public key string."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
@@ -202,8 +203,43 @@ def verify_signature(message: str, signature: str, public_key: str) -> bool:
             "-I", "forgeproof",
             "-n", "forgeproof",
             "-s", str(sig_path),
-        ], input=message)
+        ], input=message, timeout=timeout)
         return result.returncode == 0
+
+
+# Known answer for the ssh-keygen capability probe: a throwaway Ed25519 key
+# made for this purpose only (its private half was deleted when these lines
+# were written) and its SSHSIG signature, namespace "forgeproof", over the
+# message. Verifying it needs no private key and no passphrase, so ssh-keygen
+# has nothing to ask.
+_SSHSIG_PROBE_MESSAGE = "forgeproof-preflight"
+_SSHSIG_PROBE_PUBLIC_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO5iqKmq1I8XQp9PD9sfkTiOK33b9/qsSTraxzw04qhi"
+    " forgeproof-preflight")
+_SSHSIG_PROBE_SIGNATURE = (
+    "-----BEGIN SSH SIGNATURE-----\n"
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg7mKoqarUjxdCn08P2x+ROI4rfd\n"
+    "v3+qxJOtrHPDTiqGIAAAAKZm9yZ2Vwcm9vZgAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gt\n"
+    "ZWQyNTUxOQAAAEAbHU11U48IXUptfJAYQx/Mppbmmam1D+o1V2TYenYoXw7UIRl1ewqQTK\n"
+    "+wbItHg1AyoPUUeHGUx9kDasdfAaUG\n"
+    "-----END SSH SIGNATURE-----")
+
+
+def sshsig_supported() -> tuple[bool, str]:
+    """Whether this machine's ssh-keygen can do `-Y verify` (OpenSSH 8.1+),
+    with the reason. One known-answer verification: message on stdin through
+    a pipe, and a timeout, so it can never wait on a prompt."""
+    try:
+        ok = verify_signature(_SSHSIG_PROBE_MESSAGE, _SSHSIG_PROBE_SIGNATURE,
+                              _SSHSIG_PROBE_PUBLIC_KEY, timeout=10)
+    except FileNotFoundError:
+        return False, "ssh-keygen not found"
+    except subprocess.TimeoutExpired:
+        return False, "ssh-keygen -Y verify did not finish within 10 seconds"
+    if not ok:
+        return False, ("ssh-keygen found but `-Y verify` failed; ForgeProof "
+                       "needs OpenSSH 8.1 or later")
+    return True, "ssh-keygen -Y verify works"
 
 
 SSHSIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"
@@ -652,15 +688,20 @@ def cmd_preflight(_args: argparse.Namespace) -> None:
         "install": "Run: gh auth login",
     })
 
-    # ssh-keygen: availability via PATH lookup ONLY. Never spawn a bare
-    # ssh-keygen probe — `-h` is not a help flag (it means "host certificate")
-    # and invoking it starts INTERACTIVE key generation that blocks forever
-    # on a stdin prompt.
+    # ssh-keygen: availability via PATH lookup, then ONE known-answer
+    # `-Y verify` (sshsig_supported) to prove the 8.1 floor. Never spawn a
+    # bare ssh-keygen probe — `-h` is not a help flag (it means "host
+    # certificate") and invoking it starts INTERACTIVE key generation that
+    # blocks forever on a stdin prompt.
     has_sshkeygen = shutil.which("ssh-keygen") is not None
+    sshkeygen_ok, sshkeygen_detail = (
+        sshsig_supported() if has_sshkeygen else (False, "ssh-keygen not found"))
     checks.append({
         "dependency": "ssh-keygen",
-        "ok": has_sshkeygen,
-        "install": "Install OpenSSH 8.0+ (included on macOS/Linux)",
+        "ok": sshkeygen_ok,
+        "detail": sshkeygen_detail,
+        "install": ("Install OpenSSH 8.1+ (included on macOS/Linux; on Windows, "
+                    "run Windows Update or install Git for Windows)"),
     })
 
     # Python version
@@ -2045,16 +2086,29 @@ def cmd_verify(args: argparse.Namespace) -> None:
         # is already a mismatch error above; guard here so verify_signature is
         # never handed a non-str (which crashed on write_text) — a malformed
         # bundle fails cleanly instead of tracebacking.
-        sig_ok = (isinstance(stored_digest, str)
-                  and verify_signature(stored_digest, stored_signature, public_key))
+        # Only a working ssh-keygen that rejects the signature is evidence of
+        # tampering. None on PATH, or one without -Y (before OpenSSH 8.1),
+        # means the signature was not checked; the capability probe runs
+        # only after ssh-keygen was asked and said no.
+        sig_ok = False
+        sig_failed = "Ed25519 signature verification FAILED"
+        if isinstance(stored_digest, str):
+            try:
+                sig_ok = verify_signature(stored_digest, stored_signature, public_key)
+                if not sig_ok and not sshsig_supported()[0]:
+                    sig_failed = ("Signature not checked: this ssh-keygen does not "
+                                  "support -Y verify (OpenSSH 8.1+ required)")
+            except FileNotFoundError:
+                sig_failed = ("Signature not checked: ssh-keygen not found "
+                              "(OpenSSH 8.1+ required)")
         if not sig_ok:
-            errors.append("Ed25519 signature verification FAILED")
+            errors.append(sig_failed)
         elif not errors:
             info("Signature: OK")
         if canonical_ok and sig_ok:
             check("signature", "ok", "Ed25519 signature valid for stored root digest")
         elif not sig_ok:
-            check("signature", "fail", "Ed25519 signature verification FAILED")
+            check("signature", "fail", sig_failed)
         else:
             check("signature", "fail", "signature not canonical SSHSIG")
     elif not stored_signature:
