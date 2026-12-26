@@ -9,27 +9,29 @@ When you invoke ForgeProof, Claude reads a GitHub issue, extracts requirements, 
 
 ## Install
 
-In Claude Code:
+In Claude Code, add this repository as a marketplace and install from it:
 
 ```
-/plugin marketplace add anthropics/claude-plugins-community
-/plugin install forgeproof@claude-community
+/plugin marketplace add ryanjmichie-git/forgeproof-plugin
+/plugin install forgeproof@forgeproof-plugin
 /reload-plugins
 ```
-
-Or browse interactively: run `/plugin`, go to the **Discover** tab, search for `forgeproof`, press Enter, and choose your install scope.
 
 Prefer the CLI? Same commands without the leading slash:
 
 ```bash
-claude plugin marketplace add anthropics/claude-plugins-community
-claude plugin install forgeproof@claude-community
+claude plugin marketplace add ryanjmichie-git/forgeproof-plugin
+claude plugin install forgeproof@forgeproof-plugin
 ```
+
+The marketplace is this repository itself ([`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)). Its entry names this repository's Git URL with no pinned commit. We expect Claude Code to install from the `main` branch in that case; we have not run an install to confirm which commit it takes.
+
+**If you installed from Anthropic's community marketplace** (`forgeproof@claude-community`): its repository, `anthropics/claude-plugins-community`, was deprecated by its owner on 2026-12-08 (its README: "This repository is deprecated. It will be archived and then deleted."), and its ForgeProof entry stopped at v1.2.2. Remove that copy (`claude plugin uninstall forgeproof@claude-community`) and install from here.
 
 ## Requirements
 
 - **Python 3.11+** (stdlib only — no pip dependencies). Either `python3` or `python` on `PATH` works; the plugin detects which one you have.
-- **OpenSSH 8.1+** (provides `ssh-keygen` for Ed25519 signing). Included on macOS and Linux. On Windows it ships as the "OpenSSH Client" optional feature (present by default on Windows 10+, occasionally disabled — enable it under *Settings → System → Optional features*, or install [Git for Windows](https://gitforwindows.org/), which bundles it).
+- **OpenSSH 8.1+** (provides `ssh-keygen`; ForgeProof signs and verifies with `ssh-keygen -Y sign` and `-Y verify`, which first shipped in OpenSSH 8.1). Included on macOS and Linux. On Windows it is the "OpenSSH Client" optional feature (*Settings → System → Optional features*). [Microsoft's documentation](https://learn.microsoft.com/en-us/troubleshoot/windows-server/system-management-components/upgrade-in-box-openssh-to-latest-openssh-release) names in-box builds "such as 7.7p1 or 8.1p1", and a build older than 8.1 has no `-Y`. Preflight does not go by the version number: it asks `ssh-keygen` to verify one known signature, and when that fails it reports ``ssh-keygen found but `-Y verify` failed; ForgeProof needs OpenSSH 8.1 or later``. On Windows, Windows Update may deliver a newer in-box build; [Git for Windows](https://gitforwindows.org/) bundles a current `ssh-keygen` of its own.
 - **GitHub CLI** (`gh`) authenticated to your account — [install](https://cli.github.com/)
 
 ForgeProof checks all of this for you at the start of every `/forgeproof:run` (the preflight step) and tells you exactly what is missing.
@@ -88,7 +90,7 @@ Creates a git branch and opens a pull request with the provenance summary embedd
 
 Checks the Ed25519 signature, hash chain integrity, artifact hashes, and (for v1.3.0+ bundles) the embedded attestation — its DSSE signature under the bundle's own key and its signed subjects against the bundle's artifacts. Reports whether the bundle has been tampered with. The JSON output separates two verdicts: `verified` (integrity — nothing that could be checked was altered) and `complete` (completeness — the chain and every recorded artifact were actually found). Add `--strict` to turn missing evidence into failures (recommended in the origin repo or CI), and `--format markdown` for a full human-readable audit report.
 
-Requires Python 3.11+ and `ssh-keygen` (for the SSHSIG check) — nothing else.
+Requires Python 3.11+ and `ssh-keygen` from OpenSSH 8.1 or later (for the SSHSIG check) — nothing else.
 
 ### Verify with cosign (optional — interop only)
 
@@ -116,7 +118,7 @@ jobs:
     if: startsWith(github.head_ref, 'forgeproof/')
     steps:
       - uses: actions/checkout@v4
-      - uses: ryanjmichie-git/forgeproof-verify@6101dd74e10d94fb28b1e25f7435eda070b052ca # v1.1.0
+      - uses: ryanjmichie-git/forgeproof-verify@0a54de61325a7d3625609ddb249acfd38b11b04f # v1.1.1
 ```
 
 With the head-branch filter, human PRs skip the check (skipped counts as satisfied) while `forgeproof/*` branches must verify. Full setup — rulesets, classic branch protection, fork-PR behavior, strict-vs-lenient guidance — in [docs/branch-protection.md](docs/branch-protection.md).
@@ -169,7 +171,7 @@ Bundles are always produced regardless of status. The status tells reviewers whe
 
 The format has a normative specification, [`skills/run/references/rpack-format.md`](skills/run/references/rpack-format.md), and a media type name: `application/vnd.forgeproof.rpack+json` (vendor tree; status: [docs/media-type.md](docs/media-type.md)). A name is not a trust signal, and it is never written into a bundle — `format` and `version` remain the in-band identity.
 
-A JSON Schema (2020-12) for format 1.x ships at [`schemas/forgeproof-rpack-1.schema.json`](schemas/forgeproof-rpack-1.schema.json). Its immutable, tag-pinned `$id` is `https://raw.githubusercontent.com/ryanjmichie-git/forgeproof-plugin/v1.4.0/schemas/forgeproof-rpack-1.schema.json`. It describes the specification's member table and allows unknown members at every level. It is for editors and tooling: `verify` never reads it.
+A JSON Schema (2020-12) for format 1.x ships at [`schemas/forgeproof-rpack-1.schema.json`](schemas/forgeproof-rpack-1.schema.json). Its immutable, tag-pinned `$id` is `https://raw.githubusercontent.com/ryanjmichie-git/forgeproof-plugin/v1.4.1/schemas/forgeproof-rpack-1.schema.json`. It describes the specification's member table and allows unknown members at every level. It is for editors and tooling: `verify` never reads it.
 
 GitHub renders a `.rpack` as JSON, in the file view and in diffs, if your repository's `.gitattributes` carries this line:
 
@@ -184,7 +186,8 @@ Detection files for the desktop MIME database and for `file(1)` ship under `shar
 ## Security Model
 
 - **Ephemeral keys** — a new Ed25519 keypair is generated per bundle. The private key is deleted after signing. The public key is embedded in the `.rpack` for self-contained verification.
-- **Tamper evidence** — modifying any field in the bundle, any block in the chain, or any artifact file causes verification to fail.
+- **Tamper evidence** — modifying any field in the bundle, any block in the chain, or any artifact file that `verify` checks causes verification to fail. A file it reports as not found or not checked is not covered; `complete: false` says there is one.
+- **`verify` reads recorded files inside two directories only** — it reads the files a bundle records only inside the project root or, when a file is not found there, inside the directory you run it from. A recorded path that leaves both is not read: it is reported as not checked (a failure under `--strict`), with the same verdict whether or not a file exists there. Unless you pass `--project-root`, the project root is the directory the bundle was saved in (or the parent of its `.forgeproof/` folder), so a bundle can still ask about files beside it and under the directory you run `verify` from. Before verifying a bundle you do not trust, put it in the project it claims to describe or in an empty directory, and run `verify` from there. Details: [the specification, "Recorded paths"](skills/run/references/rpack-format.md#recorded-paths).
 - **No external data transmission** — all data stays local. ForgeProof only calls `gh` CLI (which uses your existing GitHub auth) and `ssh-keygen`.
 
 ## Privacy
@@ -197,7 +200,9 @@ ForgeProof stores provenance data locally in the `.forgeproof/` directory at you
 
 **"No ephemeral key found"** — The key is session-scoped. If you initialized the chain in a previous session, you'll need to re-run `/forgeproof:run N` to generate a new key.
 
-**"ssh-keygen failed"** — Ensure OpenSSH 8.1+ is installed. On macOS, the built-in ssh-keygen works. On Linux, install `openssh-client`. On Windows, enable the "OpenSSH Client" optional feature or install Git for Windows.
+**"ssh-keygen failed"** — Ensure OpenSSH 8.1+ is installed. On macOS, the built-in ssh-keygen works. On Linux, install `openssh-client`. On Windows, enable the "OpenSSH Client" optional feature. If preflight reports that `-Y verify` failed, Windows Update may deliver a newer in-box build, and Git for Windows bundles a current one.
+
+**Verification fails with "Signature not checked: …"** — The local `ssh-keygen` is missing (`ssh-keygen not found`) or has no `-Y verify` (`this ssh-keygen does not support -Y verify`). This is not tamper, and it is not a pass either: the signature was not checked at all, so a forged signature reads the same as a genuine one. The other checks still ran. Install or update OpenSSH (see Requirements) and verify again.
 
 **"artifact recheck failed" during finalize** — A recorded file changed on disk after it was recorded. This is finalize refusing to sign a bundle that doesn't match reality. Record the current state of each named file (`record --action file-edit`) and finalize again.
 
@@ -211,6 +216,10 @@ ForgeProof stores provenance data locally in the `.forgeproof/` directory at you
 
 **Verification warns "Artifact not found"** — Normal when verifying a bundle from a different checkout or branch. ForgeProof deliberately treats a *missing* artifact or chain file as a warning (it cannot be checked here), while a *modified* one is a hard error (tamper). A `.rpack` is a portable receipt, so absence means "not present in this checkout," not "altered." When verifying in the origin repo where the files should exist, a missing-artifact warning means your working tree is incomplete.
 
+**Verification warns "Artifact path outside the project root, not checked" (or "Chain file path outside the project root, not checked")** — The bundle records a path that leaves both the project root and the directory you ran `verify` from, so `verify` did not read the file behind it. By default this is a warning, and with `--strict` it is a `[strict]` failure. It is not tamper. It also means that file was not checked: a change to it is not reported. Known genuine causes: a v1.0.x bundle that recorded an absolute path into another checkout, or an absolute path that reaches the project through a symbolic link, a junction, or a Windows short name; a bundle recorded on Linux or macOS from a file whose name contains `..\`, verified on Windows. A bundle built to probe your disk looks the same.
+
+**Verification fails with "Bundle malformed: …"** — A member of the bundle has the wrong shape (for example `artifacts` is not an array, or an entry has no `path`). This points to a hand-built bundle or a producer bug, not to alteration after signing: an altered bundle fails the root digest check.
+
 ## Known Limitations
 
 - **Recording completeness is prompt-enforced** — `finalize` re-hashes every recorded file and refuses to sign if any no longer matches disk, so a signed bundle is guaranteed to match reality *for the files it records, at signing time*. That Claude recorded *every* edit it made is enforced by the skill instructions, not by cryptography. Provenance makes work attributable and tamper-evident; it does not make unrecorded work impossible.
@@ -222,15 +231,17 @@ ForgeProof stores provenance data locally in the `.forgeproof/` directory at you
 
 ForgeProof registers two hooks. Honest accounting of what they cost and when they act:
 
-- **PreToolUse (PR gate)** — Spawns on *every* Bash or PowerShell tool call while the plugin is enabled (a fast, read-only Python process that exits immediately for anything that isn't `gh pr create`). When the command *is* `gh pr create` and no signed `.rpack` exists in `.forgeproof/`, it blocks the call and tells Claude to run `/forgeproof:run` first. Both shell tools are gated — covering Bash alone would let PRs bypass provenance from Windows PowerShell sessions. It blocks through two independent protocols (a structured permission denial on stdout and exit code 2), so the gate fails **closed** regardless of which one your Claude Code version honors.
+- **PreToolUse (PR gate)** — Spawns on *every* Bash or PowerShell tool call while the plugin is enabled (a fast, read-only Python process that exits immediately for anything that isn't `gh pr create`). When the command *is* `gh pr create` and no signed `.rpack` exists in `.forgeproof/`, it blocks the call and tells Claude to run `/forgeproof:run` first. Both shell tools are gated — covering Bash alone would let PRs bypass provenance from Windows PowerShell sessions. It blocks through two independent protocols (a structured permission denial on stdout and exit code 2), so a block holds whichever of the two your Claude Code version honors.
 
 - **PostToolUse (lint feedback)** — Spawns after each `Edit`/`Write` and exits silently unless an active ForgeProof chain exists (`.forgeproof/chain-*.json`). During an active run it lints **only the edited file** (never the whole project) and surfaces up to 20 lines of findings to Claude as context. It never blocks an edit.
 
-Both hooks are registered twice, once for `python3` and once for `python`, so whichever interpreter your system has delivers the verdict — a missing interpreter produces harmless spawn noise, never a silently disabled gate. On systems with both interpreters the hooks run twice; both are read-only and idempotent, so the duplicate is cosmetic.
+Both hooks are registered twice, once for `python3` and once for `python`, so whichever of the two your system has delivers the verdict; the registration for the missing one produces harmless spawn noise. On systems with both interpreters the hooks run twice; both are read-only and idempotent, so the duplicate is cosmetic. With neither on `PATH` the gate's process cannot start, so it cannot block anything.
+
+**What the PR gate cannot see.** It is a hook, so it runs only when Claude calls the Bash or PowerShell tool; a pull request opened any other way does not pass through it. Two more limits come from Claude Code's own documentation (read 2026-12-25; neither was tested here). First, the `/ship` command (Claude Code 2.1.333 or later; [ship-command](https://code.claude.com/docs/en/ship-command)). The page says "Claude Code runs `/ship`'s own commit, push, and pull request commands itself", and its table, in the column "For `/ship`'s own commit and push", says of "tool hooks such as `PreToolUse`": "They don't run." The documentation says this of the commit and push; that the same holds for the pull request `/ship` opens is our reading. The same cell goes on: "In VS Code and the Desktop app, `/ship` can skip the commit and push if your organization or the repository has a `PreToolUse` or `PermissionRequest` hook on shell commands". ForgeProof installs a `PreToolUse` hook on shell commands; whether a plugin's hook counts there, we have not tested. Second, "On most events, when a hook fails or times out, Claude Code still carries out the action" ([hooks](https://code.claude.com/docs/en/hooks)). So the gate is a convenience inside a session. The enforcement point is the required CI check: see [docs/branch-protection.md](docs/branch-protection.md).
 
 ## Testing & Validation
 
-ForgeProof includes 311 automated tests covering:
+ForgeProof includes 390 automated tests covering:
 
 - Utility functions (SHA-256, canonical JSON determinism)
 - Cryptographic primitives — the pure-stdlib RFC 8032 Ed25519 implementation is locked to the RFC's own test vectors and rejects malleable or non-canonical hostile encodings; DSSE/Sigstore encoding has golden-string tests

@@ -88,6 +88,15 @@ not "tampered." If you are verifying in the origin repo and expect the files to 
 present, treat `artifacts_missing > 0` or a "Chain file not found" warning as a signal
 that the working tree is incomplete, and say so.
 
+A warning "Artifact path outside the project root, not checked: ..." or "Chain
+file path outside the project root, not checked. ..." is a third case, neither
+missing nor tampered: the bundle names a location outside both the project root
+and the current directory, and verify did not read it. Say that the file was
+NOT checked (so a change to it would not show), that this is not tamper, and
+that it happens with an old (v1.0.x) bundle that recorded an absolute path as
+well as with a bundle built to probe the disk. An outside artifact counts in
+`artifacts_missing`, and either warning makes `complete` false.
+
 **Attestation (bundles from v1.3.0 on).** The result carries an `attestation`
 object (`present`, `predicate_type`, `subject_count`, `key_id`, `builder`,
 `approvals`) and three additional checks: `attestation` (the embedded in-toto
@@ -113,8 +122,19 @@ Report each error clearly. Common failure scenarios:
 - "Attestation malformed" — the attestation was *signed* in a broken shape;
   verification fails, but this indicates an engine bug or a hand-built
   statement, not post-signing alteration — do not call it tamper
+- "Bundle malformed: ..." — a member of the bundle was *signed* in a broken
+  shape (for example `artifacts` is not an array, or an entry has no `path`);
+  verification fails, but like "Attestation malformed" this indicates a
+  producer bug or a hand-built bundle, not post-signing alteration — do not
+  call it tamper
+- "Signature not checked: ssh-keygen not found (OpenSSH 8.1+ required)" /
+  "Signature not checked: this ssh-keygen does not support -Y verify (OpenSSH
+  8.1+ required)" — the local `ssh-keygen` is missing or too old. NOT tamper,
+  and not a pass: the signature was not checked at all, so nothing is known
+  about it. Tell the user to install or update OpenSSH and verify again
 - "[strict] ..." — evidence is missing under `--strict` mode (absent chain or
-  artifacts), NOT tamper — the same condition is a warning without `--strict`
+  artifacts, or a recorded path outside the project root that verify did not
+  read), NOT tamper — the same condition is a warning without `--strict`
 
 For each error, explain what it means in plain language and what the user
 should do about it.

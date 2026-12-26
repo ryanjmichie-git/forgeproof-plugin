@@ -47,7 +47,7 @@ jobs:
     if: startsWith(github.head_ref, 'forgeproof/')
     steps:
       - uses: actions/checkout@v4
-      - uses: ryanjmichie-git/forgeproof-verify@6101dd74e10d94fb28b1e25f7435eda070b052ca # v1.1.0
+      - uses: ryanjmichie-git/forgeproof-verify@0a54de61325a7d3625609ddb249acfd38b11b04f # v1.1.1
 ```
 
 Pin the Action by **full commit SHA** (as above) — that is the only reference
@@ -144,3 +144,12 @@ Guidance:
   receipt but not the tree; `[strict] Chain file not found` /
   `[strict] Artifact not found` there means "cannot check here", not tamper.
   Drop `--strict` (or set `strict: "false"`).
+- **`[strict] Artifact path outside the project root, not checked` (or the
+  same for the chain file): keep strict, and look at the bundle.** The bundle
+  records a path that leaves the checkout, and the verifier did not read it.
+  Two known causes in a PR checkout: an old (v1.0.x) bundle that recorded an
+  absolute path, and a bundle built to make CI read a file outside the
+  checkout. It is not tamper, and the file behind that path was not checked.
+  The message exists from the Action release that vendors the v1.4.1
+  verifier; the release pinned above (v1.1.0) vendors the v1.3.0 verifier,
+  which opens such a path.

@@ -6,6 +6,7 @@ Integration tests require ssh-keygen: python -m pytest test_forgeproof.py -m int
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import inspect
 import io
@@ -203,27 +204,196 @@ class TestCanonicalJson:
 # ---------------------------------------------------------------------------
 
 
+_SSHKEYGEN_INSTALL = ("Install OpenSSH 8.1+ (included on macOS/Linux; on Windows, "
+                      "run Windows Update or install Git for Windows)")
+_SSHKEYGEN_TOO_OLD = ("ssh-keygen found but `-Y verify` failed; ForgeProof needs "
+                      "OpenSSH 8.1 or later")
+
+
 class TestCmdPreflight:
-    def test_preflight_never_spawns_sshkeygen(self, capsys, monkeypatch):
+    def _preflight(self, capsys, monkeypatch, sshkeygen, found=True):
+        """Run cmd_preflight with every child process replaced: gh answers,
+        and `sshkeygen(cmd, kwargs)` stands in for ssh-keygen. Returns the
+        exit code, the printed output, the ssh-keygen entry, and each
+        ssh-keygen call as subprocess.run received it: (argv, kwargs, text of
+        the allowed-signers file, text of the signature file). An ssh-keygen
+        started any other way (subprocess.Popen, subprocess.call), under
+        whatever spelling, fails the test."""
+        spawned = []
+        elsewhere = []
+
+        def is_sshkeygen(cmd) -> bool:
+            return Path(str(cmd[0])).name.lower() in ("ssh-keygen", "ssh-keygen.exe")
+
+        def fake_subprocess_run(cmd, **kwargs):
+            if not is_sshkeygen(cmd):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="gh version 2.0.0\n", stderr="")
+            files = [Path(cmd[i]).read_text() if len(cmd) > i else None
+                     for i in (4, 10)]
+            spawned.append((list(cmd), kwargs, *files))
+            return sshkeygen(cmd, kwargs)
+
+        def other_spawn(cmd, *args, **kwargs):
+            elsewhere.append(list(cmd))
+            return MagicMock(returncode=0)
+
+        monkeypatch.setattr(fp.subprocess, "run", fake_subprocess_run)
+        monkeypatch.setattr(fp.subprocess, "Popen", other_spawn)
+        monkeypatch.setattr(fp.subprocess, "call", other_spawn)
+        monkeypatch.setattr(
+            fp.shutil, "which", lambda name: (
+                f"/usr/bin/{name}" if found or name != "ssh-keygen" else None))
+        with pytest.raises(SystemExit) as exc_info:
+            fp.cmd_preflight(MagicMock())
+        assert [cmd for cmd in elsewhere if is_sshkeygen(cmd)] == []
+        assert all(argv[0] == "ssh-keygen" for argv, *_ in spawned)
+        out = json.loads(capsys.readouterr().out)
+        [entry] = [c for c in out["checks"] if c["dependency"] == "ssh-keygen"]
+        return exc_info.value.code, out, entry, spawned
+
+    def test_preflight_sshkeygen_probe_is_non_interactive(self, capsys, monkeypatch):
         """Regression: preflight used to call `ssh-keygen -h`, which is NOT a
         help flag — it starts interactive key generation and blocks forever
         on its stdin prompt (froze live sessions for minutes while Claude
-        Code backgrounded and retried it). ssh-keygen availability must come
-        from a PATH lookup only."""
-        def fake_run(cmd, **kwargs):
-            assert cmd[0] != "ssh-keygen", (
-                "preflight must not spawn ssh-keygen — PATH lookup only")
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout="gh version 2.0.0\n", stderr="")
+        Code backgrounded and retried it). Preflight may spawn ssh-keygen in
+        one shape only: a `-Y verify` of the embedded known-answer signature,
+        which reads no private key and asks nothing, with the message fed
+        through input= (a pipe, never a terminal) and under a timeout."""
+        code, out, entry, spawned = self._preflight(
+            capsys, monkeypatch,
+            lambda cmd, kwargs: subprocess.CompletedProcess(cmd, 0, "", ""))
+        assert code == 0 and out["ok"] is True
+        assert list(entry) == ["dependency", "ok", "detail", "install"]
+        assert entry == {"dependency": "ssh-keygen", "ok": True,
+                         "detail": "ssh-keygen -Y verify works",
+                         "install": _SSHKEYGEN_INSTALL}
 
-        monkeypatch.setattr(fp, "run", fake_run)
+        [(argv, kwargs, allowed_signers, signature)] = spawned
+        assert len(argv) == 11
+        assert argv[:4] == ["ssh-keygen", "-Y", "verify", "-f"]
+        assert argv[5:10] == ["-I", "forgeproof", "-n", "forgeproof", "-s"]
+        assert allowed_signers == f"forgeproof {fp._SSHSIG_PROBE_PUBLIC_KEY}\n"
+        assert signature == fp._SSHSIG_PROBE_SIGNATURE
+        assert kwargs["input"] == fp._SSHSIG_PROBE_MESSAGE
+        assert "stdin" not in kwargs and "shell" not in kwargs
+        assert kwargs["timeout"] == 10
+        # Never -h, never key generation, never a bare ssh-keygen.
+        assert not {"-h", "-t", "-N", "sign"} & set(argv)
+
+    def test_preflight_reports_old_sshkeygen(self, capsys, monkeypatch):
+        """An ssh-keygen older than 8.1 has no -Y: it prints its usage and
+        exits 1. Preflight says so before a run starts."""
+        code, out, entry, spawned = self._preflight(
+            capsys, monkeypatch,
+            lambda cmd, kwargs: subprocess.CompletedProcess(
+                cmd, 1, "", "unknown option -- Y\nusage: ssh-keygen [-q]\n"))
+        assert code == 1 and out["ok"] is False
+        assert entry == {"dependency": "ssh-keygen", "ok": False,
+                         "detail": _SSHKEYGEN_TOO_OLD,
+                         "install": _SSHKEYGEN_INSTALL}
+        assert len(spawned) == 1
+
+    def test_preflight_probe_timeout(self, capsys, monkeypatch):
+        """A probe that does not come back is a failed check, never a hung
+        session."""
+        def never_returns(cmd, kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        code, out, entry, spawned = self._preflight(
+            capsys, monkeypatch, never_returns)
+        assert code == 1 and out["ok"] is False
+        assert (entry["ok"], entry["detail"]) == (
+            False, "ssh-keygen -Y verify did not finish within 10 seconds")
+        assert len(spawned) == 1
+
+    def test_preflight_reports_missing_sshkeygen(self, capsys, monkeypatch):
+        """Not on PATH: reported as before, and nothing is spawned."""
+        code, out, entry, spawned = self._preflight(
+            capsys, monkeypatch, None, found=False)
+        assert code == 1 and out["ok"] is False
+        assert entry == {"dependency": "ssh-keygen", "ok": False,
+                         "detail": "ssh-keygen not found",
+                         "install": _SSHKEYGEN_INSTALL}
+        assert spawned == []
+
+    def test_sshsig_supported_survives_a_vanished_sshkeygen(self, monkeypatch):
+        def gone(cmd, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+        monkeypatch.setattr(fp.subprocess, "run", gone)
+        monkeypatch.setattr(fp.shutil, "which", lambda name: None)
+        assert fp.sshsig_supported() == (False, "ssh-keygen not found")
+
+    def test_sshsig_supported_says_not_found_only_when_not_on_path(
+            self, monkeypatch):
+        """FileNotFoundError has other causes (the temp directory is gone):
+        with an ssh-keygen on PATH the probe does not blame its absence."""
+        def no_temp(*args, **kwargs):
+            raise FileNotFoundError(2, "No usable temporary directory found")
+
+        monkeypatch.setattr(fp.tempfile, "TemporaryDirectory", no_temp)
         monkeypatch.setattr(fp.shutil, "which", lambda name: f"/usr/bin/{name}")
-        with pytest.raises(SystemExit) as exc_info:
-            fp.cmd_preflight(MagicMock())
-        assert exc_info.value.code == 0
-        out = json.loads(capsys.readouterr().out)
-        checks = {c["dependency"]: c for c in out["checks"]}
-        assert checks["ssh-keygen"]["ok"] is True
+        assert fp.sshsig_supported() == (False, "ssh-keygen could not be started")
+
+    @pytest.mark.parametrize("error", [
+        OSError(8, "Exec format error"),
+        OSError(22, "%1 is not a valid Win32 application", None, 193),
+        PermissionError(13, "Permission denied")], ids=["ENOEXEC", "WinError 193",
+                                                        "EACCES"])
+    def test_preflight_reports_an_unstartable_sshkeygen(
+            self, capsys, monkeypatch, error):
+        """A file named ssh-keygen that the system cannot start (empty, wrong
+        format, a directory) is a failed check, as it was a passed one in
+        v1.4.0: the report is printed either way."""
+        def unstartable(cmd, kwargs):
+            raise error
+
+        code, out, entry, spawned = self._preflight(
+            capsys, monkeypatch, unstartable)
+        assert code == 1 and out["ok"] is False
+        assert entry == {"dependency": "ssh-keygen", "ok": False,
+                         "detail": "ssh-keygen could not be started",
+                         "install": _SSHKEYGEN_INSTALL}
+        assert len(spawned) == 1
+
+    def test_preflight_with_an_empty_file_named_sshkeygen_prints_json(
+            self, tmp_path):
+        """The same through the real command line, on every platform: an
+        empty file named ssh-keygen (ssh-keygen.exe on Windows), alone on
+        PATH. v1.4.0 printed its report here."""
+        name = "ssh-keygen.exe" if os.name == "nt" else "ssh-keygen"
+        (tmp_path / name).write_bytes(b"")
+        (tmp_path / name).chmod(0o755)
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "preflight"], cwd=tmp_path,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60,
+            env=dict(os.environ, PATH=str(tmp_path)))
+        assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+        [entry] = [c for c in json.loads(r.stdout)["checks"]
+                   if c["dependency"] == "ssh-keygen"]
+        assert (entry["ok"], entry["detail"]) == (
+            False, "ssh-keygen could not be started")
+
+    def test_probe_constants_verify(self):
+        """The known answer itself, on this machine's real ssh-keygen: the
+        embedded signature verifies, and only for the embedded message."""
+        key_type, _blob, comment = fp._SSHSIG_PROBE_PUBLIC_KEY.split(" ")
+        assert (key_type, comment) == ("ssh-ed25519", "forgeproof-preflight")
+        assert fp.signature_is_canonical(fp._SSHSIG_PROBE_SIGNATURE)
+        assert "\n" not in fp._SSHSIG_PROBE_MESSAGE
+        _skip_without_sshkeygen()
+        assert fp.sshsig_supported() == (True, "ssh-keygen -Y verify works")
+        assert fp.verify_signature(
+            fp._SSHSIG_PROBE_MESSAGE + "x", fp._SSHSIG_PROBE_SIGNATURE,
+            fp._SSHSIG_PROBE_PUBLIC_KEY) is False
+
+    def test_engine_states_openssh_8_1(self):
+        """`ssh-keygen -Y` arrived in OpenSSH 8.1; 8.0 does not have it."""
+        engine = FORGEPROOF_PY.read_text(encoding="utf-8")
+        assert "8.0+" not in engine and "OpenSSH 8.0" not in engine
+        assert "(OpenSSH 8.1+)" in fp.__doc__
 
     def test_cli_output_is_utf8_on_every_platform(self, tmp_path):
         """Regression: `summary` emits an em dash; on Windows a piped stdout
@@ -947,6 +1117,21 @@ class TestCmdGatePr:
         (tmp_chain_dir / "issue-1.rpack").write_text(_shape_valid_bundle_json())
         event = {"tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}}
         assert self._run_gate(event) == 0
+
+    def test_gate_accepts_bom_prefixed_bundle(self, tmp_chain_dir, capsys):
+        """verify reads a bundle through a UTF-8 byte-order mark, so the gate
+        must too: a valid bundle behind EF BB BF is still a bundle (v1.4.0
+        blocked it). The mark in front of anything else changes nothing."""
+        event = {"tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}}
+        rpack = tmp_chain_dir / "issue-996.rpack"
+        rpack.write_bytes(
+            b"\xef\xbb\xbf" + (FIXTURE_V130 / "issue-996.rpack").read_bytes())
+        assert self._run_gate(event) == 0
+        assert capsys.readouterr().out == ""
+        for garbage in (b"not a signed bundle", b"{}", b"\xef\xbb\xbf{}"):
+            rpack.write_bytes(b"\xef\xbb\xbf" + garbage)
+            assert self._run_gate(event) == 2
+            assert "BLOCK" in capsys.readouterr().err
 
     def test_blocks_on_deeply_nested_bundle(self, tmp_chain_dir, capsys):
         """A deeply nested .rpack makes json.loads raise RecursionError. The
@@ -4762,6 +4947,15 @@ class TestFormatIdentity:
             else:  # required, dependentRequired, enum: no list may name them
                 assert not tolerated & {v for v in node if isinstance(v, str)}
 
+        patterns = [node["pattern"] for node in walk(schema)
+                    if isinstance(node, dict)
+                    and isinstance(node.get("pattern"), str)]
+        assert len(patterns) == 5
+        for pattern in patterns:
+            outside_classes = re.sub(r"\\.|\[(?:\\.|[^\]\\])*\]", "", pattern)
+            assert "$" not in outside_classes, pattern
+            assert "." not in outside_classes, pattern
+
         attestation = props["attestation"]
         if "$ref" in attestation:
             assert attestation["$ref"].startswith("#/")
@@ -4882,6 +5076,37 @@ class TestFormatIdentity:
                     offenders.append(f"{path.relative_to(PLUGIN_ROOT)}: {hits}")
         assert offenders == []
 
+    def test_docs_never_describe_unconfined_verify(self):
+        """A list of wordings the documents used before v1.4.1 for the old
+        path handling and the old OpenSSH floor, searched for in the
+        documents that describe verify today. It catches those wordings
+        coming back, not every way of saying the same thing. History is not
+        searched: PRIVACY.md's Changes table (its 1.4.0 row quotes the old
+        behaviour) and every CHANGELOG entry but 1.4.1's."""
+        policy, heading, history = (PLUGIN_ROOT / "PRIVACY.md").read_text(
+            encoding="utf-8").partition("\n## Changes\n")
+        assert heading and "| 1.4.0 |" in history
+        _, heading, rest = (PLUGIN_ROOT / "CHANGELOG.md").read_text(
+            encoding="utf-8").partition("\n## [1.4.1]")
+        entry, older, _ = rest.partition("\n## [1.4.0]")
+        assert heading and older
+        docs = {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+                for rel in (self.SPEC_PATH, "docs/media-type.md",
+                            "docs/branch-protection.md", "README.md",
+                            "skills/verify/SKILL.md")}
+        docs["PRIVACY.md"] = policy
+        docs["CHANGELOG.md [1.4.1]"] = entry
+        offenders = []
+        for rel, text in docs.items():
+            flat = " ".join(text.lower().split())
+            offenders += [f"{rel}: {phrase}" for phrase in (
+                "as given", "not confined", "does not confine", "8.0+",
+                "opens the paths a bundle records",
+                "follows the paths a bundle records", "opens whatever path",
+                "openssh 8.0", "openssh >= 8.0")
+                if phrase in flat]
+        assert offenders == []
+
     def test_attestation_wrapper_tolerance_matches_spec(
             self, tmp_path, monkeypatch, capsys):
         """The spec's "What binds a verifier": a verifier MUST NOT reject a
@@ -4926,50 +5151,1800 @@ class TestFormatIdentity:
                 statuses = {c["name"]: c["status"] for c in output["checks"]}
                 assert statuses["attestation_signature"] == "ok", mutate.__name__
 
-    def test_verify_resolves_recorded_paths_as_given(
-            self, tmp_path, monkeypatch, capsys):
-        """Pins a DOCUMENTED LIMITATION of the reference verifier, not a
-        feature: verify confines neither the recorded artifact paths nor the
-        chain-file name it builds from issue.number to the project root, in
-        any mode (docs/media-type.md, security considerations — which is why
-        that text says SHOULD and says what the verifier does). When verify
-        is hardened, change this test and that text together."""
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: path confinement (PLAN_v1.4.1.md D1-D3)
+# ---------------------------------------------------------------------------
+
+_OUTSIDE_SECRET = b"outside the project root\n"
+_OUTSIDE_SHA256 = fp.sha256_hex(_OUTSIDE_SECRET.decode("ascii"))
+_A_DIRECTORY = object()
+# What can be at an outside path: a file whose digest matches the recorded
+# one, a file whose digest does not, nothing, a directory.
+_OUTSIDE_STATES = (_OUTSIDE_SECRET, b"other bytes\n", None, _A_DIRECTORY)
+_PROBE_HOST = "forgeproof-probe.invalid"
+
+
+def _place(path: Path, state) -> None:
+    """Put a file with the given bytes, a directory, or nothing at `path`."""
+    if path.is_dir():
+        path.rmdir()
+    else:
+        path.unlink(missing_ok=True)
+    if state is _A_DIRECTORY:
+        path.mkdir()
+    elif state is not None:
+        path.write_bytes(state)
+
+
+def _resign(rpack: Path, mutate) -> None:
+    """Change a deployed bundle and sign it again with the test key."""
+    bundle = json.loads(rpack.read_text(encoding="utf-8"))
+    mutate(bundle)
+    _sign_bundle(bundle)
+    rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+
+def _record_one_artifact(rpack: Path, recorded: str) -> None:
+    _resign(rpack, lambda b: b.update(artifacts=[{
+        "path": recorded, "operation": "modify", "sha256": _OUTSIDE_SHA256}]))
+
+
+def _verify_four_modes(argv: list[str], capsys) -> list[tuple[int, str, str]]:
+    """(exit code, stdout, stderr) of cmd_verify in json lenient, json
+    strict, markdown lenient, markdown strict: everything a caller can see."""
+    results = []
+    for fmt in ("json", "markdown"):
+        for strict in ([], ["--strict"]):
+            args = fp.build_parser().parse_args(
+                ["verify", *argv, "--format", fmt, *strict])
+            with pytest.raises(SystemExit) as exc_info:
+                fp.cmd_verify(args)
+            captured = capsys.readouterr()
+            results.append((exc_info.value.code, captured.out, captured.err))
+    return results
+
+
+def _watch_filesystem(monkeypatch, forbidden: str = "") -> list[tuple[str, str]]:
+    """Wrap every entry point through which the engine could reach the
+    filesystem. Each call is recorded as (entry point, path as text); a call
+    whose path contains `forbidden` fails the test before anything is
+    touched."""
+    seen: list[tuple[str, str]] = []
+
+    def watch(owner, name: str) -> None:
+        real = getattr(owner, name)
+
+        def watched(path, *args, **kwargs):
+            spelled = str(path)
+            if forbidden and forbidden in spelled:
+                pytest.fail(f"{name}() was handed {spelled!r}")
+            seen.append((name, spelled))
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(owner, name, watched)
+
+    # os.path.islink is watched in its own right: on Windows from Python
+    # 3.12 it is a builtin that never calls os.lstat.
+    for owner, name in ((os, "stat"), (os, "lstat"), (os, "readlink"),
+                        (os.path, "islink"), (os.path, "realpath"),
+                        (Path, "exists"),
+                        (Path, "is_file"), (builtins, "open"), (io, "open")):
+        watch(owner, name)
+    return seen
+
+
+def _reaching(seen: list[tuple[str, str]], outside: Path) -> list[tuple[str, str]]:
+    """The watched calls that looked at something under `outside`, however
+    their path was spelled. lstat, islink and readlink do not follow their
+    last component, so they are placed by the directory they were made in.
+    Call this after the watch is removed."""
+    base = os.path.normcase(os.path.realpath(outside))
+    hits = []
+    for name, spelled in seen:
+        if name in ("lstat", "islink", "readlink"):
+            where = os.path.join(os.path.realpath(os.path.dirname(spelled)),
+                                 os.path.basename(spelled))
+        else:
+            where = os.path.realpath(spelled)
+        where = os.path.normcase(where)
+        if where == base or where.startswith(base + os.sep):
+            hits.append((name, spelled))
+    return hits
+
+
+def _one_verdict_in_every_state(argv: list[str], where: Path, states,
+                                monkeypatch, capsys, untouched: "Path | None" = None,
+                                forbidden: str = "") -> list[tuple[int, str, str]]:
+    """Verify once per state of `where` (see _place) and return the verdict,
+    which must be the same every time: exit code, stdout and stderr, in the
+    four modes. With `untouched`, no watched call may have looked at anything
+    under that directory."""
+    verdicts = []
+    for state in states:
+        _place(where, state)
+        with monkeypatch.context() as patched:
+            seen = _watch_filesystem(patched, forbidden)
+            verdicts.append(_verify_four_modes(argv, capsys))
+        if untouched is not None:
+            assert _reaching(seen, untouched) == [], (argv, state)
+    assert all(v == verdicts[0] for v in verdicts), argv
+    return verdicts[0]
+
+
+def _symlink_or_skip(link: Path, target, directory: bool = False) -> None:
+    """Windows creates symbolic links only with a privilege most accounts
+    lack; everywhere else a failure is a real failure."""
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("symbolic links cannot be created on this Windows account")
+
+
+def _make_alias(link: Path, target: Path) -> None:
+    """Give the directory `target` a second name: a symbolic link on POSIX,
+    a junction (which needs no privilege) on Windows."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+class TestVerifyConfinement:
+    """verify opens a recorded artifact path, and the chain-file path it
+    builds from issue.number, only inside the directory that path resolves
+    against. A path that leaves it is reported as not checked, and the whole
+    verdict (stdout, stderr, exit code, in every mode) is the same whatever
+    is at the outside location."""
+
+    ARTIFACT_OUTSIDE = "Artifact path outside the project root, not checked: "
+    CHAIN_OUTSIDE = ("Chain file path outside the project root, not checked. "
+                     "Cannot verify chain integrity.")
+    MD_INCOMPLETE = "## \u26a0\ufe0f VERIFIED (incomplete \u2014 evidence missing)"
+    MD_STRICT_FAILED = "**FAILED under --strict:**"
+
+    def _assert_artifact_outside(self, verdicts, recorded: str) -> None:
+        msg = self.ARTIFACT_OUTSIDE + recorded
+        json_lenient, json_strict, md_lenient, md_strict = verdicts
+        assert [v[0] for v in verdicts] == [0, 1, 0, 1], recorded
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (lenient["verified"], lenient["errors"],
+                lenient["warnings"]) == (True, [], [msg])
+        assert (strict["verified"], strict["errors"],
+                strict["warnings"]) == (False, ["[strict] " + msg], [])
+        for output, status in ((lenient, "warn"), (strict, "fail")):
+            assert [output[k] for k in ("artifacts_checked", "artifacts_missing",
+                                        "artifacts_tampered")] == [0, 1, 0]
+            assert output["complete"] is False
+            row = next(c for c in output["checks"] if c["name"] == "artifacts")
+            assert (row["status"], row["detail"]) == (status, "1 missing, 0 checked")
+        for _, out, _ in (md_lenient, md_strict):
+            assert out.splitlines()[0] == self.MD_INCOMPLETE
+            rows = [ln for ln in out.splitlines() if ln.startswith("| `")]
+            assert len(rows) == 1 and rows[0].endswith("| outside |"), rows
+            assert "TAMPER" not in out
+        assert self.MD_STRICT_FAILED not in md_lenient[1]
+        assert self.MD_STRICT_FAILED in md_strict[1]
+
+    def _assert_chain_outside(self, verdicts) -> None:
+        json_lenient, json_strict, md_lenient, md_strict = verdicts
+        assert [v[0] for v in verdicts] == [0, 1, 0, 1]
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (lenient["verified"], lenient["errors"],
+                lenient["warnings"]) == (True, [], [self.CHAIN_OUTSIDE])
+        assert (strict["verified"], strict["errors"], strict["warnings"]) == (
+            False, ["[strict] " + self.CHAIN_OUTSIDE], [])
+        for output, status, detail in (
+                (lenient, "warn", self.CHAIN_OUTSIDE),
+                (strict, "fail", "[strict] " + self.CHAIN_OUTSIDE)):
+            checks = {c["name"]: c for c in output["checks"]}
+            assert (checks["chain_hash"]["status"],
+                    checks["chain_hash"]["detail"]) == (status, detail)
+            assert checks["chain_linkage"]["status"] == "skipped"
+            assert output["complete"] is False
+            assert [output["bundle"][k] for k in (
+                "chain_length", "first_timestamp", "last_timestamp",
+                "commit_sha")] == [None, None, None, None]
+            # The artifact is still checked: only the chain is refused.
+            assert output["artifacts_checked"] == 1
+        for _, out, _ in (md_lenient, md_strict):
+            assert out.splitlines()[0] == self.MD_INCOMPLETE
+            assert "### Provenance timeline" not in out
+            assert "Chain file not found" not in out
+            assert "TAMPER" not in out
+        for _, out, err in verdicts:
+            # Nothing of the outside chain is echoed (its finalize block
+            # carries this commit id).
+            assert "c" * 40 not in out + err
+
+    def test_verify_confines_recorded_paths(self, tmp_path, monkeypatch, capsys):
+        """Replaces test_verify_resolves_recorded_paths_as_given, which pinned
+        the unconfined behaviour of v1.4.0 and earlier. A recorded path that
+        leaves the project is never opened: it is one "not checked" warning
+        (an error under --strict), counted as missing, and the verdict is
+        byte-identical whether the outside target matches, mismatches, is
+        absent, or is a directory."""
         outside = tmp_path / "outside" / "secret.txt"
         outside.parent.mkdir()
-        outside.write_text("outside the project root\n", encoding="utf-8")
-        for i, recorded in enumerate((outside.as_posix(),
-                                      "../../outside/secret.txt")):
+        spellings = [outside.as_posix(), "../../outside/secret.txt"]
+        if os.name == "nt":
+            spellings += [str(outside), "..\\..\\outside\\secret.txt"]
+        bare = tmp_path / "bare" / "issue-1.rpack"
+        bare.parent.mkdir()
+        for i, recorded in enumerate(spellings):
             proj = tmp_path / str(i) / "proj"
             rpack = _deploy_v12_project(proj)
-            bundle = json.loads(rpack.read_text(encoding="utf-8"))
-            bundle["artifacts"] = [{"path": recorded, "operation": "modify",
-                                    "sha256": fp.sha256_file(outside)}]
-            _sign_bundle(bundle)
-            rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+            _record_one_artifact(rpack, recorded)
+            # A second copy outside any .forgeproof/, verified from the
+            # project: the anchor is the copy's directory, and the cwd
+            # fallback has its own root.
+            shutil.copyfile(rpack, bare)
             monkeypatch.chdir(proj)
-            for mode in ([], ["--strict"]):
-                code, out = _run_verify(["--rpack", str(rpack), *mode], capsys)
-                output = json.loads(out)
-                assert (code, output["errors"]) == (0, []), recorded
-                assert output["artifacts_checked"] == 1, recorded
-                assert output["artifacts_missing"] == 0, recorded
+            for argv in (["--rpack", str(rpack)], ["--rpack", str(bare)]):
+                self._assert_artifact_outside(_one_verdict_in_every_state(
+                    argv, outside, _OUTSIDE_STATES, monkeypatch, capsys,
+                    untouched=outside.parent), recorded)
+
+        if os.name == "nt":
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            drive = next(chr(65 + i) for i in range(25, 1, -1)
+                         if not mask >> i & 1)
+            for i, recorded in enumerate((f"{drive}:x",
+                                          f"{drive}:/forgeproof-test/x")):
+                proj = tmp_path / f"drive-{i}" / "proj"
+                rpack = _deploy_v12_project(proj)
+                _record_one_artifact(rpack, recorded)
+                monkeypatch.chdir(proj)
+                self._assert_artifact_outside(
+                    _verify_four_modes(["--rpack", str(rpack)], capsys), recorded)
 
         # The chain-file leg: the only chain file lives OUTSIDE the project,
-        # and a string issue.number steers the read to it. (POSIX resolves
+        # and a string issue.number steers the path to it. (POSIX resolves
         # "chain-1/.." only if that directory exists; Windows needs nothing.)
         proj = tmp_path / "chain" / "proj"
         rpack = _deploy_v12_project(proj)
         (proj / ".forgeproof" / "chain-1").mkdir()
-        shutil.move(str(proj / ".forgeproof" / "chain-1.json"),
-                    str(tmp_path / "outside" / "stolen.json"))
-        bundle = json.loads(rpack.read_text(encoding="utf-8"))
-        bundle["issue"]["number"] = "1/../../../../outside/stolen"
-        _sign_bundle(bundle)
-        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        stolen = tmp_path / "outside" / "stolen.json"
+        chain = proj / ".forgeproof" / "chain-1.json"
+        chain_bytes = chain.read_bytes()
+        chain.unlink()
+        _resign(rpack, lambda b: b["issue"].update(
+            number="1/../../../../outside/stolen"))
         monkeypatch.chdir(proj)
-        for mode in ([], ["--strict"]):
-            code, out = _run_verify(["--rpack", str(rpack), *mode], capsys)
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], stolen,
+            (chain_bytes, b"[]\n", None, _A_DIRECTORY), monkeypatch, capsys,
+            untouched=stolen.parent))
+
+        # The chain file's root is .forgeproof/, not the project: a number
+        # that leaves .forgeproof/ and lands in the project root is outside
+        # too, whatever is there.
+        _resign(rpack, lambda b: b["issue"].update(number="1/../../stolen"))
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], proj / "stolen.json",
+            (chain_bytes, b"[]\n", b"not a chain", None, _A_DIRECTORY),
+            monkeypatch, capsys, untouched=proj / "stolen.json"))
+
+    def test_confinement_preserves_genuine_paths(
+            self, tmp_path, monkeypatch, capsys):
+        """A path is judged by where it leads, not by how it is spelled:
+        every shape a genuine bundle can carry verifies as it did before, in
+        every layout (in .forgeproof/, cwd elsewhere, --project-root, and the
+        pre-v1.2.0 cwd fallback)."""
+        def green(argv: list[str], label: str) -> None:
+            for code, out, _ in _verify_four_modes(argv, capsys)[:2]:
+                output = json.loads(out)
+                assert (code, output["errors"], output["warnings"]) == (
+                    0, [], []), (label, argv)
+                assert (output["artifacts_checked"], output["artifacts_missing"],
+                        output["complete"]) == (1, 0, True), (label, argv)
+
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        shapes = [artifact.as_posix(), "./src/anchored.py",
+                  "src/../src/anchored.py"]
+        if os.name == "nt":
+            # The last one climbs above the root and comes back: Windows
+            # collapses `..` as text, so nothing outside is ever asked for.
+            shapes += [str(artifact), str(artifact)[0].lower() + str(artifact)[1:],
+                       str(artifact).upper(), "src\\anchored.py",
+                       "../absent/../proj/src/anchored.py"]
+        bare = tmp_path / "bare" / "issue-1.rpack"
+        bare.parent.mkdir()
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        for recorded in shapes:
+            _resign(rpack, lambda b: b["artifacts"][0].update(path=recorded))
+            shutil.copyfile(rpack, bare)
+            monkeypatch.chdir(proj)
+            green(["--rpack", str(rpack)], recorded)
+            green(["--rpack", str(bare)], recorded)
+            monkeypatch.chdir(elsewhere)
+            green(["--rpack", str(rpack)], recorded)
+            green(["--rpack", str(bare), "--project-root", str(proj)], recorded)
+            green(["--rpack", str(bare), "--project-root",
+                   os.path.join("..", "proj")], recorded)
+
+        # A string issue number that stays inside .forgeproof/.
+        (proj / ".forgeproof" / "chain-x").mkdir()
+        _resign(rpack, lambda b: (
+            b["artifacts"][0].update(path="src/anchored.py"),
+            b["issue"].update(number="x/../chain-1")))
+        monkeypatch.chdir(proj)
+        green(["--rpack", str(rpack)], "x/../chain-1")
+
+        # A path no filesystem can represent stays "not found".
+        nul = "src/a\x00b"
+        _resign(rpack, lambda b: (
+            b["artifacts"][0].update(path=nul), b["issue"].update(number=1)))
+        lenient, strict = _verify_four_modes(["--rpack", str(rpack)], capsys)[:2]
+        assert (lenient[0], json.loads(lenient[1])["warnings"]) == (
+            0, ["Artifact not found: " + nul])
+        assert (strict[0], json.loads(strict[1])["errors"]) == (
+            1, ["[strict] Artifact not found: " + nul])
+
+    def test_outside_messages_are_never_tamper_class(
+            self, tmp_path, monkeypatch, capsys):
+        """An outside path is missing evidence, never evidence of alteration:
+        neither message matches a tamper marker, and a recorded path that
+        itself spells one out cannot turn the report into a tamper verdict."""
+        for message in (self.ARTIFACT_OUTSIDE, self.CHAIN_OUTSIDE):
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in message] == []
+
+        proj = tmp_path / "w" / "proj"
+        rpack = _deploy_v12_project(proj)
+        (proj / ".forgeproof" / "chain-1").mkdir()
+        hostile = "../../Artifact tampered hash mismatch"
+
+        def both_outside(bundle: dict) -> None:
+            bundle["artifacts"] = [{"path": hostile, "operation": "modify",
+                                    "sha256": _OUTSIDE_SHA256}]
+            bundle["issue"]["number"] = "1/../../../../stolen"
+        _resign(rpack, both_outside)
+        monkeypatch.chdir(proj)
+        json_lenient, json_strict, md_lenient, md_strict = _verify_four_modes(
+            ["--rpack", str(rpack)], capsys)
+        messages = [self.CHAIN_OUTSIDE, self.ARTIFACT_OUTSIDE + hostile]
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (json_lenient[0], lenient["errors"], lenient["warnings"]) == (
+            0, [], messages)
+        assert (json_strict[0], strict["errors"], strict["warnings"]) == (
+            1, ["[strict] " + m for m in messages], [])
+        for _, out, _ in (md_lenient, md_strict):
+            assert out.splitlines()[0] == self.MD_INCOMPLETE
+            assert "TAMPER DETECTED" not in out
+
+    def test_unc_path_reaches_no_filesystem_call(
+            self, tmp_path, monkeypatch, capsys):
+        """A recorded path that names a network host is refused on its
+        spelling alone. On Windows, merely asking whether such a path exists
+        opens a session to the host, so nothing that could open it is ever
+        handed that name."""
+        spellings = ["//" + _PROBE_HOST + "/share/x"]
+        if os.name == "nt":
+            spellings.append("\\\\" + _PROBE_HOST + "\\share\\x")
+        for i, recorded in enumerate(spellings):
+            proj = tmp_path / str(i) / "proj"
+            rpack = _deploy_v12_project(proj)
+            _record_one_artifact(rpack, recorded)
+            monkeypatch.chdir(proj)
+            with monkeypatch.context() as patched:
+                _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            self._assert_artifact_outside(verdicts, recorded)
+
+    def test_root_spelled_through_an_alias(self, tmp_path, monkeypatch, capsys):
+        """A candidate is inside when its spelling is inside the root as
+        given OR the root resolved, so a root reached through an alias still
+        finds a canonical absolute path (a v1.0.x shape). The opposite
+        spelling, an alias path under a canonical root, is outside: it is
+        refused on spelling alone and never looked at."""
+        proj = tmp_path / "real" / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        link = tmp_path / "link"
+        _make_alias(link, tmp_path / "real")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+
+        _resign(rpack, lambda b: b["artifacts"][0].update(
+            path=artifact.as_posix()))
+        aliased = link / "proj" / ".forgeproof" / "issue-1.rpack"
+        for code, out, _ in _verify_four_modes(["--rpack", str(aliased)],
+                                               capsys)[:2]:
             output = json.loads(out)
             assert (code, output["errors"], output["warnings"]) == (0, [], [])
-            statuses = {c["name"]: c["status"] for c in output["checks"]}
-            assert statuses["chain_hash"] == "ok"
+            assert (output["artifacts_checked"], output["complete"]) == (1, True)
+
+        through_alias = (link / "proj" / "src" / "anchored.py").as_posix()
+        _resign(rpack, lambda b: b["artifacts"][0].update(path=through_alias))
+        self._assert_artifact_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], artifact,
+            (b"ANSWER = 42\n", b"ANSWER = 43\n", None, _A_DIRECTORY),
+            monkeypatch, capsys, forbidden=str(link)), through_alias)
+
+    def test_link_leaving_the_root_is_refused_before_it_is_followed(
+            self, tmp_path, monkeypatch, capsys):
+        """A symbolic link inside the project whose target is outside is read
+        (os.readlink) and refused; nothing is asked of the target. That
+        includes the POSIX shape `link/../file`, which reads as inside when
+        `..` is collapsed as text but is opened by the system in the parent
+        of the link's target: what is judged is the path that would be
+        opened."""
+        def cases(outside: Path):
+            # (recorded path, [(link under src/, its target, is a directory)])
+            secret = outside / "secret.txt"
+            climb = os.path.join("..", "..", "outside", "secret.txt")
+            yield "src/link.txt", [("link.txt", secret, False)]
+            yield "src/rel.txt", [("rel.txt", climb, False)]
+            yield "src/dir/secret.txt", [("dir", outside, True)]
+            yield "src/a.txt", [("a.txt", "b.txt", False),
+                                ("b.txt", secret, False)]
+            if os.name != "nt":
+                yield "src/sub/../secret.txt", [("sub", outside / "sub", True)]
+                # A link to the root itself stays inside; the `..` after it
+                # is what leaves.
+                yield "src/up/../outside/secret.txt", [
+                    ("up", outside.parent / "proj", True)]
+
+        for i in range(len(list(cases(tmp_path)))):
+            outside = tmp_path / str(i) / "outside"
+            (outside / "sub").mkdir(parents=True)
+            recorded, links = list(cases(outside))[i]
+            proj = tmp_path / str(i) / "proj"
+            rpack = _deploy_v12_project(proj)
+            for name, target, directory in links:
+                _symlink_or_skip(proj / "src" / name, target, directory)
+            _record_one_artifact(rpack, recorded)
+            monkeypatch.chdir(proj)
+            self._assert_artifact_outside(_one_verdict_in_every_state(
+                ["--rpack", str(rpack)], outside / "secret.txt",
+                _OUTSIDE_STATES, monkeypatch, capsys, untouched=outside),
+                recorded)
+
+        # The chain file itself is a link out of .forgeproof/.
+        proj = tmp_path / "chain" / "proj"
+        rpack = _deploy_v12_project(proj)
+        outside = tmp_path / "chain" / "outside"
+        outside.mkdir()
+        chain = proj / ".forgeproof" / "chain-1.json"
+        chain_bytes = chain.read_bytes()
+        chain.unlink()
+        _symlink_or_skip(chain, outside / "stolen.json")
+        monkeypatch.chdir(proj)
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], outside / "stolen.json",
+            (chain_bytes, b"[]\n", None, _A_DIRECTORY), monkeypatch, capsys,
+            untouched=outside))
+
+    def test_forgeproof_directory_leading_out_of_the_project_is_outside(
+            self, tmp_path, monkeypatch, capsys):
+        """The chain file is confined to the project as well as to its
+        .forgeproof directory. A .forgeproof that is itself a link to another
+        project's would otherwise hand a bundle that project's chain: its
+        timeline, its length, its commit id."""
+        orig = tmp_path / "orig"
+        rpack = _deploy_v12_project(orig)
+        chain_bytes = (orig / ".forgeproof" / "chain-1.json").read_bytes()
+        other = tmp_path / "other" / ".forgeproof"
+        other.mkdir(parents=True)
+        site = tmp_path / "site"
+        (site / "src").mkdir(parents=True)
+        shutil.copyfile(rpack, site / "issue-1.rpack")
+        shutil.copyfile(orig / "src" / "anchored.py", site / "src" / "anchored.py")
+        _make_alias(site / ".forgeproof", other)
+        monkeypatch.chdir(site)
+        # The link (a junction on Windows) is read and refused: nothing is
+        # asked of the directory it names.
+        self._assert_chain_outside(_one_verdict_in_every_state(
+            ["--rpack", str(site / "issue-1.rpack")], other / "chain-1.json",
+            (chain_bytes, b"[]\n", None, _A_DIRECTORY), monkeypatch, capsys,
+            untouched=other))
+
+    def test_forgeproof_directory_link_is_read_before_anything_resolves_it(
+            self, tmp_path, monkeypatch, capsys):
+        """os.path.realpath on Windows opens what it resolves, so a
+        .forgeproof that is a link to a network share has to be refused by
+        reading the link, before its path is handed to realpath. The link is
+        simulated: no real one may point at a host."""
+        orig = tmp_path / "orig"
+        rpack = _deploy_v12_project(orig)
+        site = tmp_path / "site"
+        (site / "src").mkdir(parents=True)
+        shutil.copyfile(rpack, site / "issue-1.rpack")
+        shutil.copyfile(orig / "src" / "anchored.py", site / "src" / "anchored.py")
+        link = os.path.normcase(str(site / ".forgeproof"))
+        target = ("\\\\?\\UNC\\" + _PROBE_HOST + "\\share\\x" if os.name == "nt"
+                  else "/" + _PROBE_HOST + "/share/x")
+        monkeypatch.chdir(site)
+        with monkeypatch.context() as patched:
+            seen = _watch_filesystem(patched, forbidden=_PROBE_HOST)
+            patched.setattr(os.path, "islink", lambda path: (
+                os.path.normcase(os.path.abspath(path)) == link))
+            patched.setattr(os, "readlink", lambda path: target)
+            verdicts = _verify_four_modes(
+                ["--rpack", str(site / "issue-1.rpack")], capsys)
+        self._assert_chain_outside(verdicts)
+        assert [call for call in seen
+                if call[0] == "realpath" and ".forgeproof" in call[1]] == []
+
+    def test_resolved_location_is_judged_when_the_walk_sees_no_link(
+            self, tmp_path, monkeypatch, capsys):
+        """Step 3 stands on its own. With the walk blinded (as it is to a
+        reparse point that is neither a symbolic link nor a junction), a
+        directory link still cannot lead out, because the resolved location
+        of the path is judged before anything is opened."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        _make_alias(proj / "src" / "jn", outside)
+        _record_one_artifact(rpack, "src/jn/secret.txt")
+        monkeypatch.chdir(proj)
+        verdicts = []
+        for state in _OUTSIDE_STATES:
+            _place(outside / "secret.txt", state)
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched)
+                patched.setattr(fp, "_is_link", lambda path: False)
+                verdicts.append(
+                    _verify_four_modes(["--rpack", str(rpack)], capsys))
+            # Resolving looks at where the link leads (on Windows it opens a
+            # handle there); the engine neither reads the target nor asks
+            # whether it exists.
+            assert [call for call in _reaching(seen, outside) if call[0] in (
+                "open", "stat", "exists", "is_file")] == []
+        assert all(v == verdicts[0] for v in verdicts)
+        self._assert_artifact_outside(verdicts[0], "src/jn/secret.txt")
+
+    @pytest.mark.skipif(os.name == "nt",
+                        reason="Windows collapses `..` as text before it opens a path")
+    def test_climb_above_the_root_and_back_is_outside_on_posix(
+            self, tmp_path, monkeypatch, capsys):
+        """POSIX opens a path one component at a time, so
+        `../probe/../proj/src/x` resolves only if the directory `../probe`
+        exists: opening it would tell a hostile bundle what is outside the
+        project. A recorded path that climbs above its root is outside even
+        though its collapsed spelling comes back in, and the verdict is the
+        same whatever is at the place it passes through."""
+        base = tmp_path / "w"
+        proj = base / "proj"
+        rpack = _deploy_v12_project(proj)
+        (proj / ".forgeproof" / "chain-1").mkdir()
+        probe = base / "probe"
+        monkeypatch.chdir(proj)
+
+        def verdicts_across_probe_states(where: Path) -> list:
+            return _one_verdict_in_every_state(
+                ["--rpack", str(rpack)], where,
+                (_A_DIRECTORY, None, b"a file\n"), monkeypatch, capsys,
+                untouched=where)
+
+        for recorded in ("../probe/../proj/src/anchored.py",
+                         f"{base.as_posix()}/probe/../proj/src/anchored.py",
+                         "../proj/src/anchored.py"):
+            _resign(rpack, lambda b: b["artifacts"][0].update(path=recorded))
+            self._assert_artifact_outside(
+                verdicts_across_probe_states(probe), recorded)
+
+        # The chain-file name climbs out of .forgeproof/ and comes back.
+        _resign(rpack, lambda b: (
+            b["artifacts"][0].update(path="src/anchored.py"),
+            b["issue"].update(number="1/../../probe/../.forgeproof/chain-1")))
+        self._assert_chain_outside(verdicts_across_probe_states(proj / "probe"))
+
+    @pytest.mark.skipif(os.name == "nt",
+                        reason="Windows does not let a working directory be removed")
+    def test_removed_working_directory_is_not_a_crash(
+            self, tmp_path, monkeypatch, capsys):
+        """With the working directory gone the cwd fallback has no root, so
+        nothing resolves there; the anchored lookup works as it always did."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)],
+                                               capsys)[:2]:
+            output = json.loads(out)
+            assert (code, output["errors"], output["warnings"]) == (0, [], [])
+            assert (output["artifacts_checked"], output["complete"]) == (1, True)
+        (proj / "src" / "anchored.py").unlink()
+        code, out, _ = _verify_four_modes(["--rpack", str(rpack)], capsys)[0]
+        assert (code, json.loads(out)["warnings"]) == (
+            0, ["Artifact not found: src/anchored.py"])
+
+    def test_link_inside_the_root_is_followed(self, tmp_path, monkeypatch, capsys):
+        """Links that stay inside the project are not an escape: an artifact
+        reached through two of them is checked as before."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        _symlink_or_skip(proj / "src" / "alias.py", "anchored.py")
+        _symlink_or_skip(proj / "src" / "again.py", "alias.py")
+        _resign(rpack, lambda b: b["artifacts"][0].update(path="src/again.py"))
+        monkeypatch.chdir(proj)
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)],
+                                               capsys)[:2]:
+            output = json.loads(out)
+            assert (code, output["errors"], output["warnings"],
+                    output["artifacts_checked"]) == (0, [], [], 1)
+
+    @pytest.mark.skipif(os.name != "nt",
+                        reason="spellings os.readlink returns on Windows")
+    def test_link_walk_reads_windows_target_forms(self, tmp_path, monkeypatch):
+        """On Windows os.readlink returns a target in the \\\\?\\ namespace,
+        and a link to a share as \\\\?\\UNC\\host\\share. Both are judged as
+        the ordinary path they name, and a target on another host is refused
+        without any call that could contact it (os.path.realpath on Windows
+        opens what it resolves, so the link is read first). The links here
+        are simulated: creating real ones needs a privilege."""
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        real = proj / "src" / "real.txt"
+        real.write_bytes(_OUTSIDE_SECRET)
+        outside = tmp_path / "outside" / "secret.txt"
+        outside.parent.mkdir()
+        outside.write_bytes(_OUTSIDE_SECRET)
+        link = proj / "src" / "link.txt"
+        host = _PROBE_HOST + "\\share\\x"
+        targets = {
+            "\\\\?\\" + str(real): True,
+            "real.txt": True,
+            "\\\\?\\" + str(outside): False,
+            str(outside): False,
+            "..\\..\\outside\\secret.txt": False,
+            "\\\\" + host: False,
+            # Every way a \\?\ target can name a host or a volume. Only a
+            # drive letter or UNC (in any case) is read as an ordinary path;
+            # the rest is outside without being resolved.
+            "\\\\?\\UNC\\" + host: False,
+            "\\\\?\\unc\\" + host: False,
+            "\\\\?\\Unc\\" + host: False,
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\" + host: False,
+            "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\" + host: False,
+            "\\\\?\\GLOBAL\\UNC\\" + host: False,
+            "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x": False,
+            "\\\\?\\" + str(real)[:2] + "x": False,
+            "\\\\.\\UNC\\" + host: False,
+            "\\??\\UNC\\" + host: False,
+        }
+        roots = fp._root_forms(proj)
+        for target, expected in targets.items():
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                patched.setattr(os.path, "islink", lambda path: (
+                    os.path.normcase(path) == os.path.normcase(str(link))))
+                patched.setattr(os, "readlink", lambda path, target=target: target)
+                assert fp._confined(roots, link, Path("src/link.txt")) is expected, target
+            assert _reaching(seen, outside.parent) == [], target
+            if not expected:
+                # Refused by reading the link: nothing resolved it.
+                assert [c for c in seen if c[0] == "realpath"] == [], target
+
+        # A project that itself lives on a share: \\?\UNC\host\share, in any
+        # case, is the same place as \\host\share. Nothing here may reach
+        # the filesystem.
+        share = "\\\\" + _PROBE_HOST + "\\share"
+        roots = (os.path.normcase(share + "\\proj\\"),) * 3
+        link = share + "\\proj\\src\\link.txt"
+        for target, expected in (
+                ("\\\\?\\UNC\\" + _PROBE_HOST + "\\share\\proj\\src\\real.txt", True),
+                ("\\\\?\\unc\\" + _PROBE_HOST + "\\share\\proj\\src\\real.txt", True),
+                ("\\\\?\\UNC\\" + _PROBE_HOST + "\\other\\x", False),
+                ("\\\\?\\C:\\proj\\src\\real.txt", False)):
+            with monkeypatch.context() as patched:
+                _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                # The project is fictional, so the engine's own question
+                # ("is this component a link?") is answered here.
+                patched.setattr(fp, "_is_link", lambda path: (
+                    os.path.normcase(path) == os.path.normcase(link)))
+                patched.setattr(os, "readlink", lambda path, target=target: target)
+                patched.setattr(os.path, "realpath", os.path.abspath)
+                assert fp._confined(roots, Path(link),
+                                    Path("src/link.txt")) is expected, target
+
+    @pytest.mark.skipif(os.name != "nt", reason="a colon names a drive or a "
+                        "stream only on Windows")
+    def test_component_that_looks_like_a_drive_is_walked_as_a_name(
+            self, tmp_path, monkeypatch):
+        """`src\\d:s` is the stream `s` of `src\\d`, and os.path.join would
+        take `d:s` for a path on drive D. The walk joins components with the
+        separator alone, so a one-letter link is still seen before anything
+        resolves it, and nothing is asked of another drive."""
+        proj = tmp_path / "proj"
+        (proj / "src" / "sub").mkdir(parents=True)
+        monkeypatch.chdir(proj)
+        roots = fp._root_forms(Path("."))
+        inside_proj = os.path.normcase(str(proj)) + "\\"
+
+        # src\d is (simulated) a link to a share; the system reports the
+        # link for the plain name and for any stream spelling of it.
+        link = os.path.normcase(str(proj / "src" / "d"))
+
+        def is_the_link(path) -> bool:
+            spelled = os.path.normcase(os.path.abspath(path))
+            return spelled == link or spelled.startswith(link + ":")
+        for recorded in ("src/d", "src/d:s", "src/d::$DATA", "src/d:s/more",
+                         "src/D::$INDEX_ALLOCATION/x"):
+            candidate = Path(recorded)
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched, forbidden=_PROBE_HOST)
+                patched.setattr(os.path, "islink", is_the_link)
+                patched.setattr(os, "readlink", lambda path: (
+                    "\\\\?\\UNC\\" + _PROBE_HOST + "\\share\\f"))
+                assert fp._confined(roots, candidate, candidate) is False, recorded
+            assert [c for c in seen if c[0] == "realpath"] == [], recorded
+
+        # No link at all: every call the walk makes stays under the project.
+        for recorded in ("src/d:secret.txt", "src/d:/Windows/win.ini",
+                         "src/d:", "src/sub/q:x/y"):
+            candidate = Path(recorded)
+            with monkeypatch.context() as patched:
+                seen = _watch_filesystem(patched)
+                fp._confined(roots, candidate, candidate)
+            assert [c for c in seen if c[0] in ("lstat", "islink", "readlink")
+                    and not os.path.normcase(os.path.abspath(c[1])).startswith(
+                        inside_proj)] == [], recorded
+
+    def test_junction_leaving_the_root_is_read_and_refused(
+            self, tmp_path, monkeypatch, capsys):
+        """A Windows junction is not a symbolic link (os.path.islink says
+        no), but it names another place just the same. The walk reads it
+        like a link, so nothing is asked of the directory it names. One that
+        stays inside the project is followed as before. (Elsewhere the
+        directory link is a symbolic link.)"""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        _make_alias(proj / "src" / "jn", outside)
+        _record_one_artifact(rpack, "src/jn/secret.txt")
+        monkeypatch.chdir(proj)
+        self._assert_artifact_outside(_one_verdict_in_every_state(
+            ["--rpack", str(rpack)], outside / "secret.txt", _OUTSIDE_STATES,
+            monkeypatch, capsys, untouched=outside), "src/jn/secret.txt")
+
+        (proj / "lib").mkdir()
+        shutil.copyfile(proj / "src" / "anchored.py", proj / "lib" / "anchored.py")
+        _make_alias(proj / "src" / "in", proj / "lib")
+        _resign(rpack, lambda b: b.update(artifacts=[{
+            "path": "src/in/anchored.py", "operation": "create",
+            "sha256": fp.sha256_file(proj / "lib" / "anchored.py")}]))
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)],
+                                               capsys)[:2]:
+            output = json.loads(out)
+            assert (code, output["errors"], output["warnings"],
+                    output["artifacts_checked"]) == (0, [], [], 1)
+
+    def test_error_while_judging_means_outside(
+            self, tmp_path, monkeypatch, capsys):
+        """An OSError from resolving the candidate, or from reading a link,
+        means the path is outside: never inside, and never a traceback. The
+        file here is the genuine in-project artifact, so "inside" would be
+        visible as a checked artifact."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        monkeypatch.chdir(proj)
+        roots = fp._root_forms(proj)
+        real_realpath = os.path.realpath
+
+        def realpath_refuses(path, *args, **kwargs):
+            if os.path.basename(path) == "anchored.py":
+                raise PermissionError(13, "Permission denied")
+            return real_realpath(path, *args, **kwargs)
+
+        def readlink_refuses(path):
+            raise PermissionError(13, "Permission denied")
+
+        for patches in (
+                [(os.path, "realpath", realpath_refuses)],
+                [(os.path, "islink", lambda path: (
+                    os.path.basename(path) == "anchored.py")),
+                 (os, "readlink", readlink_refuses)]):
+            with monkeypatch.context() as patched:
+                for owner, name, fake in patches:
+                    patched.setattr(owner, name, fake)
+                assert fp._confined(roots, artifact,
+                                    Path("src/anchored.py")) is False, patches
+                verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            self._assert_artifact_outside(verdicts, "src/anchored.py")
+
+    @pytest.mark.skipif(os.name != "nt", reason="share roots are a Windows form")
+    def test_project_at_a_share_root_or_a_drive_root(
+            self, tmp_path, monkeypatch, capsys):
+        """A root that is the root of a share, or of a drive, contains its
+        children like any other directory. (Only this machine's own
+        administrative share is used.)"""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        artifact = proj / "src" / "anchored.py"
+        from_root = artifact.relative_to(artifact.anchor)
+        bare = tmp_path / "bare" / "issue-1.rpack"
+        bare.parent.mkdir()
+        _resign(rpack, lambda b: b["artifacts"][0].update(
+            path=from_root.as_posix()))
+        shutil.copyfile(rpack, bare)
+        # cwd = project: the chain is found there, and the recorded path
+        # (spelled from the drive root) can only be found at the anchor.
+        monkeypatch.chdir(proj)
+
+        drive_root = Path(artifact.anchor)
+        assert fp._confined(fp._root_forms(drive_root), drive_root / from_root,
+                            from_root) is True
+        share = "\\\\localhost\\" + artifact.drive[0] + "$"
+        if not os.path.isdir(share):
+            pytest.skip(f"the administrative share {share} is not reachable here")
+        spellings = (share, share + "\\", share.replace("\\", "/"),
+                     "\\\\?\\UNC\\" + share[2:])
+        for root in spellings:
+            assert fp._confined(fp._root_forms(Path(root)), Path(root) / from_root,
+                                from_root) is True, root
+        for root in (artifact.anchor, *spellings[:3]):
+            for code, out, _ in _verify_four_modes(
+                    ["--rpack", str(bare), "--project-root", root], capsys)[:2]:
+                output = json.loads(out)
+                assert (code, output["errors"], output["warnings"]) == (
+                    0, [], []), root
+                assert (output["artifacts_checked"],
+                        output["complete"]) == (1, True), root
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows path normalization")
+    def test_directory_name_ending_in_a_space_stays_not_found(
+            self, tmp_path, monkeypatch, capsys):
+        """os.path.realpath can answer in the \\\\?\\ namespace (it does for a
+        directory component that ends in a space or a dot when the file is
+        absent). That is still a place inside the project, so the artifact
+        is "not found" as before, not "outside"."""
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        monkeypatch.chdir(proj)
+        for recorded in ("src /anchored.py", "src ./anchored.py",
+                         "src/. /anchored.py"):
+            _resign(rpack, lambda b: b["artifacts"][0].update(path=recorded))
+            lenient, strict = _one_verdict_in_every_state(
+                ["--rpack", str(rpack)], proj / "src" / "anchored.py",
+                (None, b"ANSWER = 42\n"), monkeypatch, capsys)[:2]
+            assert (lenient[0], json.loads(lenient[1])["warnings"]) == (
+                0, ["Artifact not found: " + recorded])
+            assert (strict[0], json.loads(strict[1])["errors"]) == (
+                1, ["[strict] Artifact not found: " + recorded])
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows case folding")
+    def test_look_alike_of_the_root_is_outside(
+            self, tmp_path, monkeypatch, capsys):
+        """A sibling directory whose name differs from the root's only by a
+        character that a case fold maps to an ASCII letter (KELVIN SIGN for
+        `K`) is another directory: NTFS keeps the two apart. The resolved
+        comparison folds ASCII case only, so a file there is outside even
+        when the lexical comparison is taken in (ntpath.normcase falls back
+        to str.lower, which folds the sign, where LCMapStringEx is missing).
+        ASCII case spellings of the real root still match."""
+        proj = tmp_path / "Kit"
+        rpack = _deploy_v12_project(proj)
+        twin = tmp_path / ("\u212ait")
+        twin.mkdir()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["Kit", "\u212ait"]
+        monkeypatch.chdir(proj)
+
+        def lower(path) -> str:
+            return os.fspath(path).replace("/", "\\").lower()
+
+        for normcase in (os.path.normcase, lower):
+            recorded = str(twin / "secret.txt")
+            _record_one_artifact(rpack, recorded)
+            verdicts = []
+            for state in _OUTSIDE_STATES:
+                _place(twin / "secret.txt", state)
+                with monkeypatch.context() as patched:
+                    seen = _watch_filesystem(patched)
+                    patched.setattr(os.path, "normcase", normcase)
+                    verdicts.append(
+                        _verify_four_modes(["--rpack", str(rpack)], capsys))
+                assert [c for c in _reaching(seen, twin) if c[0] in (
+                    "open", "stat", "exists", "is_file")] == []
+            assert all(v == verdicts[0] for v in verdicts)
+            self._assert_artifact_outside(verdicts[0], recorded)
+
+            upper = str(proj / "src" / "anchored.py").upper()
+            _resign(rpack, lambda b: b.update(artifacts=[{
+                "path": upper, "operation": "create",
+                "sha256": fp.sha256_file(proj / "src" / "anchored.py")}]))
+            with monkeypatch.context() as patched:
+                patched.setattr(os.path, "normcase", normcase)
+                code, out, _ = _verify_four_modes(
+                    ["--rpack", str(rpack)], capsys)[1]
+            output = json.loads(out)
+            assert (code, output["errors"], output["artifacts_checked"]) == (
+                0, [], 1)
+
+    def test_link_walk_stops_after_forty_hops(self, tmp_path, monkeypatch):
+        """Forty links in a row are followed, as the Linux kernel does; a
+        longer run, or a loop, is outside. The links are simulated so the
+        limit is tested on every platform."""
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        roots = fp._root_forms(proj)
+
+        def number(path) -> int:
+            name = os.path.basename(path)
+            return int(name[1:]) if name[:1] == "l" and name[1:].isdigit() else -1
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "readlink", lambda path: f"l{number(path) + 1}")
+            for length, expected in ((40, True), (41, False)):
+                # l0 -> l1 -> ... -> l<length>, the last one not a link.
+                patched.setattr(os.path, "islink", lambda path, length=length: (
+                    0 <= number(path) < length))
+                assert fp._confined(roots, proj / "l0", Path("l0")) is expected, length
+            patched.setattr(os.path, "islink",
+                            lambda path: os.path.basename(path) == "loop")
+            patched.setattr(os, "readlink", lambda path: "loop")
+            assert fp._confined(roots, proj / "loop", Path("loop")) is False
+
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: clean errors (PLAN_v1.4.1.md D4, Appendix D)
+# ---------------------------------------------------------------------------
+
+_MD_FAILED = "## \u274c VERIFICATION FAILED"
+_MD_TAMPER = "## \u274c TAMPER DETECTED"
+_CHECK_NAMES = ["format", "root_digest", "signature", "chain_hash",
+                "chain_linkage", "artifacts", "coverage",
+                "attestation", "attestation_signature", "attestation_subjects"]
+_NOT_UTF8 = "forgeproof: error: bundle is not UTF-8 text ("
+_CHAIN_MISMATCH = ("Chain hash mismatch: chain file has been modified since "
+                   "bundle was signed")
+_CHAIN_UNDECODABLE = "chain file is not decodable text"
+_MALFORMED = {
+    "version": "Bundle malformed: version is an array or object",
+    "artifacts": "Bundle malformed: artifacts is not an array",
+    "entry": "Bundle malformed: artifact entry 0 is not an object",
+    "path": "Bundle malformed: artifact entry 0 has no string path",
+    "sha256": "Bundle malformed: artifact entry 0 has no sha256",
+    "evaluation": "Bundle malformed: evaluation is not an object",
+    "uncovered": ("Bundle malformed: evaluation.uncovered_requirements is "
+                  "not a list of strings"),
+}
+
+
+def _member(key: str, value):
+    return lambda bundle: bundle.update({key: value})
+
+
+def _uncovered(value):
+    return lambda bundle: bundle["evaluation"].update(
+        uncovered_requirements=value)
+
+
+def _one_entry(**entry):
+    return _member("artifacts", [{"operation": "create", **entry}])
+
+
+# Appendix D, unreadable document: what is done to the bundle's bytes.
+_UNDECODABLE_BUNDLES = {
+    "UTF-16 with BOM": lambda raw: raw.decode("utf-8").encode("utf-16"),
+    "UTF-32 with BOM": lambda raw: raw.decode("utf-8").encode("utf-32"),
+    "stray 0xFF": lambda raw: raw.replace(b"Anchor test", b"Anchor \xff test", 1),
+    "cp1252 0xE9": lambda raw: raw.replace(b"Anchor test", b"Anchor t\xe9st", 1),
+}
+
+# Appendix D, malformed member: (row, change to the bundle, key of the one
+# error in _MALFORMED, the check row that fails).
+_MALFORMED_ROWS = [
+    ('version ["1.1.0"]', _member("version", ["1.1.0"]), "version", "format"),
+    ('version {"a": 1}', _member("version", {"a": 1}), "version", "format"),
+    ('artifacts "x"', _member("artifacts", "x"), "artifacts", "artifacts"),
+    ("artifacts 5", _member("artifacts", 5), "artifacts", "artifacts"),
+    ("artifacts null", _member("artifacts", None), "artifacts", "artifacts"),
+    ('artifacts {"a": 1}', _member("artifacts", {"a": 1}), "artifacts", "artifacts"),
+    ("artifact entry 5", _member("artifacts", [5]), "entry", "artifacts"),
+    ('artifact entry "x"', _member("artifacts", ["x"]), "entry", "artifacts"),
+    ("artifact entry null", _member("artifacts", [None]), "entry", "artifacts"),
+    ("artifact entry without path", _one_entry(sha256="0" * 64), "path", "artifacts"),
+    ("artifact entry path 5", _one_entry(path=5, sha256="0" * 64), "path", "artifacts"),
+    ("no sha256, regular file present", _one_entry(path="src/anchored.py"),
+     "sha256", "artifacts"),
+    ("evaluation []", _member("evaluation", []), "evaluation", "coverage"),
+    ("uncovered_requirements [1]", _uncovered([1]), "uncovered", "coverage"),
+]
+
+
+def _locale_codec(monkeypatch, codec: str) -> None:
+    """Make every read_text() that names no encoding decode with `codec`, as
+    it does on a machine whose locale codec that is."""
+    real = Path.read_text
+
+    def read_text(self, encoding=None, *args, **kwargs):
+        return real(self, encoding or codec, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+class TestCleanErrors:
+    """Every input on which v1.4.0's verify died of an uncaught exception
+    (PLAN_v1.4.1.md Appendix D; the ssh-keygen row belongs to another phase)
+    gets a clean error and keeps exit code 1. A document that cannot be read
+    dies with a message and no stdout; a document that parses but has a
+    malformed member gets the whole verdict with one error that is not
+    tamper-class. Inputs v1.4.0 answered without a traceback keep their
+    answer."""
+
+    def _deploy(self, tmp_path, monkeypatch) -> "tuple[Path, Path]":
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        monkeypatch.chdir(proj)
+        return proj, rpack
+
+    def _cli(self, proj: Path) -> "subprocess.CompletedProcess":
+        """The same input through the real command line: the exit code and
+        the absence of a traceback are properties of the process."""
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+             ".forgeproof/issue-1.rpack"], cwd=proj, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert r.returncode == 1, r.stderr
+        assert "Traceback" not in r.stderr
+        return r
+
+    @pytest.mark.parametrize("row", list(_UNDECODABLE_BUNDLES))
+    def test_undecodable_bundle_dies_with_a_message(
+            self, tmp_path, monkeypatch, capsys, row):
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        raw = rpack.read_bytes()
+        rpack.write_bytes(_UNDECODABLE_BUNDLES[row](raw))
+        assert rpack.read_bytes() != raw
+        for code, out, err in _verify_four_modes(["--rpack", str(rpack)], capsys):
+            assert (code, out) == (1, "")
+            assert err.startswith(_NOT_UTF8) and err.count("\n") == 1, err
+            assert "Traceback" not in err
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in err] == []
+        r = self._cli(proj)
+        assert r.stdout == "" and r.stderr.startswith(_NOT_UTF8)
+
+    @pytest.mark.parametrize("change,message,failing", [
+        pytest.param(*row[1:], id=row[0]) for row in _MALFORMED_ROWS])
+    def test_malformed_member_gets_a_verdict(
+            self, tmp_path, monkeypatch, capsys, change, message, failing):
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        _resign(rpack, change)
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        assert all("Traceback" not in err for _, _, err in verdicts)
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert list(output)[:7] == TestVerifyContract.LEGACY_KEYS
+            assert [c["name"] for c in output["checks"]] == _CHECK_NAMES
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                False, [_MALFORMED[message]], [])
+            row = next(c for c in output["checks"] if c["name"] == failing)
+            assert (row["status"], row["detail"]) == ("fail", _MALFORMED[message])
+            if failing == "artifacts":
+                assert [output[k] for k in (
+                    "artifacts_checked", "artifacts_missing",
+                    "artifacts_tampered")] == [0, 0, 0]
+            if message == "evaluation":
+                assert (output["evaluation_status"],
+                        output["bundle"]["evaluation_status"]) == (
+                            "unknown", "unknown")
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_FAILED
+            assert "TAMPER" not in out
+        assert json.loads(self._cli(proj).stdout)["errors"] == [_MALFORMED[message]]
+
+    def _assert_chain_undecodable(self, verdicts) -> None:
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        assert all("Traceback" not in err for _, _, err in verdicts)
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert list(output)[:7] == TestVerifyContract.LEGACY_KEYS
+            assert [c["name"] for c in output["checks"]] == _CHECK_NAMES
+            # The existing error, once, whichever read met the bad byte.
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                False, [_CHAIN_MISMATCH], [])
+            checks = {c["name"]: (c["status"], c["detail"])
+                      for c in output["checks"]}
+            assert checks["chain_hash"] == (
+                "fail", "chain file has been modified since bundle was signed")
+            assert checks["chain_linkage"] == ("fail", _CHAIN_UNDECODABLE)
+            assert output["bundle"]["chain_length"] is None
+            assert output["artifacts_checked"] == 1
+        for _, out, _ in verdicts[2:]:
+            # The reused error is tamper-class, as it is for any chain file
+            # that no longer matches the sealed hash.
+            assert out.splitlines()[0] == _MD_TAMPER
+            assert f"| chain_linkage | fail | {_CHAIN_UNDECODABLE} |" in out
+            assert "### Provenance timeline" not in out
+
+    @pytest.mark.parametrize("byte", [b"\x81", b"\xff"], ids=["0x81", "0xFF"])
+    @pytest.mark.parametrize("codec", [None, "cp1252", "utf-8"])
+    def test_undecodable_chain_file_gets_a_verdict(
+            self, tmp_path, monkeypatch, capsys, byte, codec):
+        """verify reads the chain file twice: under the locale codec for the
+        hash, then as UTF-8 for the blocks. cp1252 decodes 0xFF and not 0x81;
+        UTF-8 decodes neither. So both reads are driven on every platform by
+        naming the locale codec (None: this machine's own)."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        chain = proj / ".forgeproof" / "chain-1.json"
+        raw = chain.read_bytes()
+        chain.write_bytes(raw.replace(b"Anchor test", b"Anchor " + byte + b" test", 1))
+        assert chain.read_bytes() != raw
+        if codec:
+            _locale_codec(monkeypatch, codec)
+        self._assert_chain_undecodable(
+            _verify_four_modes(["--rpack", str(rpack)], capsys))
+        if not codec:
+            self._cli(proj)
+
+    def test_chain_file_only_the_locale_codec_decodes_is_one_mismatch(
+            self, tmp_path, monkeypatch, capsys):
+        """A bundle can seal the hash of the text the locale codec makes of
+        an undecodable chain file. The first read then finds nothing wrong
+        and the second cannot decode the file: still one mismatch error, and
+        never a chain_hash row that says ok."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        chain = proj / ".forgeproof" / "chain-1.json"
+        chain.write_bytes(chain.read_bytes().replace(
+            b"Anchor test", b"Anchor \xff test", 1))
+        _locale_codec(monkeypatch, "cp1252")
+        _resign(rpack, _member("chain_hash", fp.sha256_hex(chain.read_text())))
+        self._assert_chain_undecodable(
+            _verify_four_modes(["--rpack", str(rpack)], capsys))
+
+    def test_read_json_file_dies_on_undecodable_bytes(self, tmp_path, capsys):
+        """The shared reader serves every chain and bundle load: bytes that
+        are not UTF-8 are a message and exit 1, as invalid JSON already is."""
+        path = tmp_path / "chain-5.json"
+        path.write_bytes(b"[\xff]")
+        with pytest.raises(SystemExit) as exc_info:
+            fp.read_json_file(path, "chain for issue 5")
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith(
+            f"forgeproof: error: chain for issue 5 is not UTF-8 text ({path}): ")
+
+    def test_clean_errors_leave_neighbours_unchanged(
+            self, tmp_path, monkeypatch, capsys):
+        """The inputs beside the crash rows, which v1.4.0 answered without a
+        traceback (PLAN_v1.4.1.md E9), keep that answer: same exit code,
+        errors, warnings and counters, lenient and strict."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        (proj / "src" / "adir").mkdir()
+        sha = "0" * 64
+        unknown = "Unknown bundle version: 5 (known: 1.0.0, 1.1.0)"
+        no_chain = ("Chain file not found (None). Cannot verify chain integrity. "
+                    "This is normal if verifying a bundle from another repository.")
+        nul = "Artifact not found: src/a\x00b"
+        absent = "Artifact not found: src/absent.py"
+        # (change, errors, warnings, errors under --strict, warnings under
+        # --strict, [checked, missing, tampered])
+        rows = [
+            (_member("version", 5), [], [unknown], [], [unknown], [1, 0, 0]),
+            (_member("artifacts", {}), [], [], [], [], [0, 0, 0]),
+            (_member("artifacts", ""), [], [], [], [], [0, 0, 0]),
+            (_one_entry(path="src/a\x00b", sha256=sha),
+             [], [nul], ["[strict] " + nul], [], [0, 1, 0]),
+            (_one_entry(path="", sha256=sha),
+             ["Artifact is not a file: "], [], ["Artifact is not a file: "], [],
+             [0, 0, 1]),
+            (_one_entry(path="src/absent.py"),
+             [], [absent], ["[strict] " + absent], [], [0, 1, 0]),
+            (_one_entry(path="src/adir"),
+             ["Artifact is not a file: src/adir"], [],
+             ["Artifact is not a file: src/adir"], [], [0, 0, 1]),
+            (_one_entry(path="src/anchored.py", sha256=5),
+             ["Artifact tampered: src/anchored.py hash mismatch"], [],
+             ["Artifact tampered: src/anchored.py hash mismatch"], [], [1, 0, 1]),
+            (_member("issue", [1]),
+             [], [no_chain], ["[strict] " + no_chain], [], [1, 0, 0]),
+            (_uncovered("ab"), [], ["Uncovered requirements: a, b"],
+             [], ["Uncovered requirements: a, b"], [1, 0, 0]),
+            (_uncovered({"REQ-2": 1}), [], ["Uncovered requirements: REQ-2"],
+             [], ["Uncovered requirements: REQ-2"], [1, 0, 0]),
+        ]
+        pristine = rpack.read_bytes()
+
+        def answers() -> list:
+            found = []
+            for code, out, err in _verify_four_modes(
+                    ["--rpack", str(rpack)], capsys)[:2]:
+                assert "Traceback" not in err
+                output = json.loads(out)
+                found.append((code, output["errors"], output["warnings"],
+                              [output[k] for k in (
+                                  "artifacts_checked", "artifacts_missing",
+                                  "artifacts_tampered")]))
+            return found
+
+        for i, (change, errors, warnings, strict_errors, strict_warnings,
+                counters) in enumerate(rows):
+            rpack.write_bytes(pristine)
+            _resign(rpack, change)
+            assert answers() == [
+                (1 if errors else 0, errors, warnings, counters),
+                (1 if strict_errors else 0, strict_errors, strict_warnings,
+                 counters)], i
+
+        # No sha256 and a file that cannot be read: still "unreadable", since
+        # the digest is only missed once there is one to compare it with.
+        rpack.write_bytes(pristine)
+        _resign(rpack, _one_entry(path="src/anchored.py"))
+        with monkeypatch.context() as patched:
+            def locked(path):
+                raise OSError("locked")
+            patched.setattr(fp, "sha256_file", locked)
+            unreadable = ["Artifact unreadable: src/anchored.py (locked)"]
+            assert answers() == [(1, unreadable, [], [0, 0, 1])] * 2
+
+    def test_malformed_entry_adds_to_no_counter(
+            self, tmp_path, monkeypatch, capsys):
+        """checked, missing and tampered count the well-formed entries that
+        were looked at. A malformed entry is none of the three."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        (proj / "src" / "adir").mkdir()
+        sha = "0" * 64
+        _resign(rpack, lambda b: b.update(artifacts=[
+            5,
+            b["artifacts"][0],
+            {"operation": "create", "sha256": sha},
+            {"path": "src/absent.py", "operation": "create", "sha256": sha},
+            {"path": "src/adir", "operation": "create", "sha256": sha},
+            {"path": "src/anchored.py", "operation": "create"}]))
+        malformed = ["Bundle malformed: artifact entry 0 is not an object",
+                     "Bundle malformed: artifact entry 2 has no string path",
+                     "Bundle malformed: artifact entry 5 has no sha256"]
+        json_lenient, json_strict, md_lenient, _ = _verify_four_modes(
+            ["--rpack", str(rpack)], capsys)
+        lenient = json.loads(json_lenient[1])
+        strict = json.loads(json_strict[1])
+        assert (json_lenient[0], json_strict[0]) == (1, 1)
+        assert lenient["errors"] == [
+            malformed[0], malformed[1], "Artifact is not a file: src/adir",
+            malformed[2]]
+        assert lenient["warnings"] == ["Artifact not found: src/absent.py"]
+        assert strict["errors"] == [
+            malformed[0], malformed[1],
+            "[strict] Artifact not found: src/absent.py",
+            "Artifact is not a file: src/adir", malformed[2]]
+        for output in (lenient, strict):
+            assert [output[k] for k in (
+                "artifacts_checked", "artifacts_missing",
+                "artifacts_tampered")] == [1, 1, 1]
+            row = next(c for c in output["checks"] if c["name"] == "artifacts")
+            assert (row["status"], row["detail"]) == ("fail", "; ".join(malformed))
+        rows = [ln for ln in md_lenient[1].splitlines() if ln.startswith("| `")]
+        assert [ln.split(" | ")[-1].rstrip(" |") for ln in rows] == [
+            "checked", "missing", "tampered"]
+
+    def test_artifacts_row_names_the_first_three_malformed_entries(
+            self, tmp_path, monkeypatch, capsys):
+        """Every malformed entry is an error; the `artifacts` row's detail
+        stops at three, as the chain_linkage row's does."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        _resign(rpack, lambda b: b.update(
+            artifacts=[5, "x", None, 7, b["artifacts"][0]]))
+        malformed = [f"Bundle malformed: artifact entry {i} is not an object"
+                     for i in range(4)]
+        for code, out, _ in _verify_four_modes(["--rpack", str(rpack)], capsys)[:2]:
+            output = json.loads(out)
+            assert code == 1 and output["errors"] == malformed
+            row = next(c for c in output["checks"] if c["name"] == "artifacts")
+            assert (row["status"], row["detail"]) == (
+                "fail", "; ".join(malformed[:3]))
+            assert [output[k] for k in (
+                "artifacts_checked", "artifacts_missing",
+                "artifacts_tampered")] == [1, 0, 0]
+
+    def test_malformed_artifacts_on_an_attested_bundle_also_fail_the_subjects(
+            self, tmp_path, monkeypatch, capsys):
+        """With the attestation left in place, the signed statement still
+        names the artifact the malformed member no longer lists. The subject
+        check says so, and that error is tamper-class: such a bundle reads
+        TAMPER DETECTED, not VERIFICATION FAILED (PLAN_v1.4.1.md Step 0b
+        decision 10)."""
+        proj, rpack = _attested_deploy(tmp_path)
+        monkeypatch.chdir(proj)
+        _resign(rpack, _member("artifacts", 5))
+        subjects = "Attestation subjects do not match the bundle's artifacts"
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert output["errors"] == [_MALFORMED["artifacts"], subjects]
+            checks = {c["name"]: c["status"] for c in output["checks"]}
+            assert [name for name, status in checks.items() if status != "ok"] == [
+                "artifacts", "attestation_subjects"]
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_TAMPER
+
+    @pytest.mark.parametrize("lasting", [True, False], ids=["every time", "once"])
+    def test_chain_file_unreadable_on_the_utf8_look(
+            self, tmp_path, monkeypatch, capsys, lasting):
+        """verify looks at the chain file as UTF-8 before it loads it. A file
+        that cannot be read at that moment is left to the load that follows,
+        which reports it as v1.4.0 did ("cannot read chain ...", exit 1, no
+        traceback), or succeeds if the refusal has passed."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        real = Path.read_text
+        refused = []
+
+        def read_text(self, encoding=None, *args, **kwargs):
+            if (self.name == "chain-1.json" and encoding == "utf-8-sig"
+                    and (lasting or not refused)):
+                refused.append(self)
+                raise PermissionError(13, "Permission denied")
+            return real(self, encoding, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", read_text)
+        args = fp.build_parser().parse_args(["verify", "--rpack", str(rpack)])
+        with pytest.raises(SystemExit) as exc_info:
+            fp.cmd_verify(args)
+        captured = capsys.readouterr()
+        if lasting:
+            assert (exc_info.value.code, captured.out) == (1, "")
+            assert "forgeproof: error: cannot read chain for issue 1 (" in captured.err
+            assert len(refused) == 2
+        else:
+            assert exc_info.value.code == 0
+            assert json.loads(captured.out)["errors"] == []
+            assert len(refused) == 1
+
+    def test_malformed_messages_embed_nothing_and_are_never_tamper_class(
+            self, tmp_path, monkeypatch, capsys):
+        """No new string matches a tamper marker, and none carries a value
+        from the bundle: a bundle whose malformed member spells out tamper
+        markers gets the same fixed error, and its text appears nowhere in
+        the output."""
+        for message in (*_MALFORMED.values(), _CHAIN_UNDECODABLE,
+                        "is not UTF-8 text"):
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in message] == []
+
+        hostile = "Artifact tampered: hash mismatch, prev_hash, Chain hash mismatch"
+        assert [m for m in fp.TAMPER_ERROR_MARKERS if m in hostile]
+        rows = [
+            (_member("version", [hostile]), "version", "format"),
+            (_member("version", {hostile: hostile}), "version", "format"),
+            (_member("artifacts", hostile), "artifacts", "artifacts"),
+            (_member("artifacts", {hostile: hostile}), "artifacts", "artifacts"),
+            (_member("artifacts", [hostile]), "entry", "artifacts"),
+            (_member("artifacts", [[hostile]]), "entry", "artifacts"),
+            (_one_entry(path=[hostile], sha256=hostile), "path", "artifacts"),
+            (_one_entry(sha256=hostile, note=hostile), "path", "artifacts"),
+            (_one_entry(path="src/anchored.py", note=hostile), "sha256", "artifacts"),
+            (_member("evaluation", hostile), "evaluation", "coverage"),
+            (_member("evaluation", [hostile]), "evaluation", "coverage"),
+            (_uncovered([[hostile]]), "uncovered", "coverage"),
+            (_uncovered([hostile, 1]), "uncovered", "coverage"),
+        ]
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        pristine = rpack.read_bytes()
+        for i, (change, message, failing) in enumerate(rows):
+            rpack.write_bytes(pristine)
+            _resign(rpack, change)
+            verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            assert [v[0] for v in verdicts] == [1, 1, 1, 1], i
+            for _, out, err in verdicts:
+                assert hostile not in out + err, i
+            for _, out, _ in verdicts[:2]:
+                output = json.loads(out)
+                assert output["errors"] == [_MALFORMED[message]], i
+                row = next(c for c in output["checks"] if c["name"] == failing)
+                assert row["detail"] == _MALFORMED[message], i
+            for _, out, _ in verdicts[2:]:
+                assert out.splitlines()[0] == _MD_FAILED, i
+
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: a missing or too-old ssh-keygen is "not checked",
+# not tamper (PLAN_v1.4.1.md D7, Appendix D last row)
+# ---------------------------------------------------------------------------
+
+_SIG_FAILED = "Ed25519 signature verification FAILED"
+_NO_SSHKEYGEN = ("Signature not checked: ssh-keygen not found "
+                 "(OpenSSH 8.1+ required)")
+_OLD_SSHKEYGEN = ("Signature not checked: this ssh-keygen does not support "
+                  "-Y verify (OpenSSH 8.1+ required)")
+_NO_DASH_Y = ("unknown option -- Y\n"
+              "usage: ssh-keygen [-q] [-b bits] [-t dsa | ecdsa | ed25519 | rsa]\n")
+
+
+def _sshkeygen_calls(monkeypatch, answer=None) -> list:
+    """Record every ssh-keygen call the engine makes, as (argv, kwargs).
+    `answer(cmd, kwargs)` stands in for the process; with None the real one
+    runs."""
+    real = fp.run
+    calls = []
+
+    def run(cmd, **kwargs):
+        if cmd[0] != "ssh-keygen":
+            return real(cmd, **kwargs)
+        calls.append((list(cmd), kwargs))
+        return real(cmd, **kwargs) if answer is None else answer(cmd, kwargs)
+    monkeypatch.setattr(fp, "run", run)
+    return calls
+
+
+class TestVerifySshKeygenCapability:
+    """verify asks ssh-keygen one question, and only a working ssh-keygen
+    that answers "no" is evidence of tampering. No ssh-keygen, or one from
+    before OpenSSH 8.1 (no -Y), means the signature was not checked: exit 1
+    as before, a verdict in place of a traceback or a false TAMPER, and the
+    checks that need no ssh-keygen still run. A working ssh-keygen sees no
+    change: the capability probe runs only after a signature check failed."""
+
+    def _deploy(self, tmp_path, monkeypatch) -> "tuple[Path, Path]":
+        proj, rpack = _attested_deploy(tmp_path)
+        monkeypatch.chdir(proj)
+        return proj, rpack
+
+    def _assert_not_checked(self, verdicts, message: str) -> None:
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        assert all("Traceback" not in err for _, _, err in verdicts)
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert list(output)[:7] == TestVerifyContract.LEGACY_KEYS
+            assert [c["name"] for c in output["checks"]] == _CHECK_NAMES
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                False, [message], [])
+            checks = {c["name"]: (c["status"], c["detail"])
+                      for c in output["checks"]}
+            assert checks["signature"] == ("fail", message)
+            # Everything that needs no ssh-keygen was still evaluated.
+            assert [name for name, (status, _) in checks.items()
+                    if status != "ok"] == ["signature"]
+            assert output["artifacts_checked"] == 1
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_FAILED
+            assert "TAMPER" not in out
+            assert f"| signature | fail | {message} |" in out
+
+    def test_not_checked_messages_are_never_tamper_class(self):
+        for message in (_NO_SSHKEYGEN, _OLD_SSHKEYGEN):
+            assert [m for m in fp.TAMPER_ERROR_MARKERS if m in message] == []
+        assert [m for m in fp.TAMPER_ERROR_MARKERS if m in _SIG_FAILED]
+
+    def test_verify_without_sshkeygen_is_clean(
+            self, tmp_path, monkeypatch, capsys):
+        """v1.4.0 died of FileNotFoundError with nothing on stdout."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+
+        def absent(cmd, kwargs):
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+        calls = _sshkeygen_calls(monkeypatch, absent)
+        monkeypatch.setattr(fp.shutil, "which", lambda name: None)
+        self._assert_not_checked(
+            _verify_four_modes(["--rpack", str(rpack)], capsys), _NO_SSHKEYGEN)
+        # One attempt per run: nothing to probe when there is no ssh-keygen.
+        assert len(calls) == 4
+
+        # The same through the real command line, with an empty PATH.
+        empty = tmp_path / "empty-path"
+        empty.mkdir()
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+             ".forgeproof/issue-1.rpack"], cwd=proj, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
+            env=dict(os.environ, PATH=str(empty)))
+        assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+        assert json.loads(r.stdout)["errors"] == [_NO_SSHKEYGEN]
+
+    def test_missing_temp_directory_is_not_a_missing_sshkeygen(
+            self, tmp_path, monkeypatch, capsys):
+        """FileNotFoundError with an ssh-keygen on PATH has another cause
+        (here: no temp directory to write the signature into). It is not
+        reported as "ssh-keygen not found"; it surfaces as it did in v1.4.0."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+
+        def no_temp(*args, **kwargs):
+            raise FileNotFoundError(2, "No usable temporary directory found")
+        monkeypatch.setattr(fp.tempfile, "TemporaryDirectory", no_temp)
+        args = fp.build_parser().parse_args(["verify", "--rpack", str(rpack)])
+        with pytest.raises(FileNotFoundError):
+            fp.cmd_verify(args)
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("probe", [
+        subprocess.TimeoutExpired(["ssh-keygen"], 10),
+        OSError(8, "Exec format error"),
+        FileNotFoundError(2, "No such file or directory")],
+        ids=["timed out", "could not start", "vanished"])
+    def test_probe_that_did_not_run_keeps_the_tamper_verdict(
+            self, tmp_path, monkeypatch, capsys, probe):
+        """ssh-keygen rejected the bundle's signature, and then the known-
+        answer probe stalled or could not be started. Nothing says this
+        ssh-keygen lacks -Y, so the rejection stands, as in v1.4.0. Only a
+        probe that ran and was refused turns it into "not checked"."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+
+        def answer(cmd, kwargs):
+            if kwargs["input"] == fp._SSHSIG_PROBE_MESSAGE:
+                raise probe
+            return subprocess.CompletedProcess(
+                cmd, 255, "", "Could not verify signature.\n")
+        calls = _sshkeygen_calls(monkeypatch, answer)
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert output["errors"] == [_SIG_FAILED]
+            row = next(c for c in output["checks"] if c["name"] == "signature")
+            assert (row["status"], row["detail"]) == ("fail", _SIG_FAILED)
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == _MD_TAMPER
+        assert len(calls) == 8
+
+    @pytest.mark.skipif(os.name == "nt", reason=(
+        "the wrapper is a POSIX script; a Windows process can only start "
+        "ssh-keygen.exe"))
+    def test_stalled_probe_as_a_real_process_keeps_the_tamper_verdict(
+            self, tmp_path, monkeypatch):
+        """The same with real processes: a wrapper named ssh-keygen, alone on
+        PATH, hands every call to this machine's ssh-keygen except the
+        known-answer probe, on which it sleeps. The real ssh-keygen rejects
+        the bundle's signature; ten seconds later the verdict is that
+        rejection. (This test waits out the probe's timeout.)"""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        bundle = json.loads(rpack.read_text(encoding="utf-8"))
+        bundle["signature"] = fp.sign_ed25519("0" * 64, _test_signing_key()[0])
+        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        wrapper_dir = tmp_path / "wrapper"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "ssh-keygen"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "m=$(/bin/cat)\n"
+            f'if [ "$m" = {fp._SSHSIG_PROBE_MESSAGE} ]; then exec /bin/sleep 60; fi\n'
+            f'printf %s "$m" | {shlex.quote(shutil.which("ssh-keygen"))} "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+        r = subprocess.run(
+            [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+             ".forgeproof/issue-1.rpack"], cwd=proj, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+            env=dict(os.environ, PATH=str(wrapper_dir)))
+        assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+        assert json.loads(r.stdout)["errors"] == [_SIG_FAILED]
+
+    def test_verify_old_sshkeygen_is_not_tamper(
+            self, tmp_path, monkeypatch, capsys):
+        """v1.4.0 reported TAMPER DETECTED on a genuine bundle."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        calls = _sshkeygen_calls(
+            monkeypatch,
+            lambda cmd, kwargs: subprocess.CompletedProcess(cmd, 1, "", _NO_DASH_Y))
+        self._assert_not_checked(
+            _verify_four_modes(["--rpack", str(rpack)], capsys), _OLD_SSHKEYGEN)
+        # Per run: the bundle's signature, then the known-answer probe, which
+        # alone carries a timeout.
+        assert len(calls) == 8
+        for (_, asked), (_, probe) in zip(calls[::2], calls[1::2]):
+            assert asked.get("timeout") is None
+            assert asked["input"] != fp._SSHSIG_PROBE_MESSAGE
+            assert (probe["input"], probe["timeout"]) == (
+                fp._SSHSIG_PROBE_MESSAGE, 10)
+
+    def test_bad_signature_on_a_working_sshkeygen_is_still_tamper(
+            self, tmp_path, monkeypatch, capsys):
+        """The real verdict is not softened: a signature that this machine's
+        ssh-keygen rejects is reported exactly as in v1.4.0, whether it is
+        canonical armor over another message or the bundle's own signature
+        behind a leading space."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        bundle = json.loads(rpack.read_text(encoding="utf-8"))
+        not_canonical = ("Signature field has trailing or altered data "
+                         "(not canonical SSHSIG)")
+        shapes = [
+            (fp.sign_ed25519("0" * 64, _test_signing_key()[0]), [_SIG_FAILED]),
+            (" " + bundle["signature"], [not_canonical, _SIG_FAILED]),
+        ]
+        for signature, errors in shapes:
+            bundle["signature"] = signature
+            rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+            with monkeypatch.context() as patched:
+                calls = _sshkeygen_calls(patched)
+                verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+            assert [v[0] for v in verdicts] == [1, 1, 1, 1]
+            for _, out, _ in verdicts[:2]:
+                output = json.loads(out)
+                assert output["errors"] == errors
+                row = next(c for c in output["checks"] if c["name"] == "signature")
+                assert (row["status"], row["detail"]) == ("fail", _SIG_FAILED)
+            for _, out, _ in verdicts[2:]:
+                assert out.splitlines()[0] == _MD_TAMPER
+                assert f"| signature | fail | {_SIG_FAILED} |" in out
+            assert len(calls) == 8
+
+    def test_good_signature_spawns_no_probe(self, tmp_path, monkeypatch, capsys):
+        """A working ssh-keygen and a genuine bundle: one ssh-keygen process
+        per run, as in v1.4.0, and no timeout on it."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        digest = json.loads(rpack.read_text(encoding="utf-8"))["root_digest"]
+        calls = _sshkeygen_calls(monkeypatch)
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [0, 0, 0, 0]
+        assert len(calls) == 4
+        for argv, kwargs in calls:
+            assert argv[:3] == ["ssh-keygen", "-Y", "verify"]
+            assert kwargs["input"] == digest and kwargs.get("timeout") is None
+
+    def test_no_probe_when_sshkeygen_was_never_asked(
+            self, tmp_path, monkeypatch, capsys):
+        """A root_digest that is not a string is never handed to ssh-keygen,
+        so there is no failed signature check to explain: v1.4.0's answer,
+        and no process at all."""
+        proj, rpack = self._deploy(tmp_path, monkeypatch)
+        bundle = json.loads(rpack.read_text(encoding="utf-8"))
+        bundle["root_digest"] = 7
+        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        calls = _sshkeygen_calls(monkeypatch)
+        code, out = _run_verify(["--rpack", str(rpack)], capsys)
+        assert code == 1
+        assert _SIG_FAILED in json.loads(out)["errors"]
+        assert calls == []
+
+    @pytest.mark.skipif(os.name == "nt", reason=(
+        "the stand-in is a POSIX script; a Windows process can only start "
+        "ssh-keygen.exe"))
+    def test_sshkeygen_without_dash_y_as_a_real_process(self, tmp_path):
+        """A stand-in for an ssh-keygen older than 8.1, first on PATH, run
+        through the real command line: it prints "unknown option -- Y" and
+        its usage and exits 1, as OpenSSH's own getopt does. Preflight fails
+        with the reason, verify reports the signature as not checked, and
+        both come straight back. The bundle is the frozen v1.3.0 fixture,
+        genuine and attested."""
+        shim_dir = tmp_path / "old-openssh"
+        shim_dir.mkdir()
+        shim = shim_dir / "ssh-keygen"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "echo 'unknown option -- Y' >&2\n"
+            "echo 'usage: ssh-keygen [-q] [-b bits] [-t dsa | ecdsa | ed25519 "
+            "| rsa] [-m format]' >&2\n"
+            "exit 1\n", encoding="utf-8")
+        shim.chmod(0o755)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        TestV130Compat()._deploy(proj)
+
+        def cli(*argv) -> "subprocess.CompletedProcess":
+            # PATH holds the stand-in only, so preflight finds no gh to call.
+            r = subprocess.run(
+                [sys.executable, str(FORGEPROOF_PY), *argv], cwd=proj,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", timeout=60,
+                env=dict(os.environ, PATH=str(shim_dir)))
+            assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+            return r
+
+        [entry] = [c for c in json.loads(cli("preflight").stdout)["checks"]
+                   if c["dependency"] == "ssh-keygen"]
+        assert entry == {"dependency": "ssh-keygen", "ok": False,
+                         "detail": _SSHKEYGEN_TOO_OLD,
+                         "install": _SSHKEYGEN_INSTALL}
+
+        rpack = ".forgeproof/issue-996.rpack"
+        output = json.loads(cli("verify", "--rpack", rpack, "--strict").stdout)
+        assert output["errors"] == [_OLD_SSHKEYGEN]
+        assert [(c["name"], c["status"]) for c in output["checks"]
+                if c["status"] != "ok"] == [("signature", "fail")]
+        report = cli("verify", "--rpack", rpack, "--format", "markdown").stdout
+        assert report.splitlines()[0] == _MD_FAILED
+        assert "TAMPER" not in report
+
+
+# ---------------------------------------------------------------------------
+# v1.4.1 verify hardening: a key comment outside the ANSI code page
+# (PLAN_v1.4.1.md Step 0b, Ryan's decision I)
+# ---------------------------------------------------------------------------
+
+# user@host in Cyrillic and Devanagari: no Windows ANSI code page encodes
+# both (the East Asian ones have Cyrillic and CJK; none has Devanagari).
+_NON_LATIN_COMMENT = ("\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442"
+                      "\u0435\u043b\u044c@\u0939\u094b\u0938\u094d\u091f")
+
+
+def _test_key_with_comment(comment: str) -> str:
+    """The test key's public half, carrying `comment` in place of its own."""
+    return " ".join([*_test_signing_key()[1].split(" ")[:2], comment])
+
+
+class TestKeyCommentOutsideAnsiCodePage:
+    """The comment of `public_key` is free text (ssh-keygen's default is
+    user@host) and is part of what the bundle signs. v1.4.0 wrote the
+    allowed-signers file through the locale codec, so on Windows a genuine
+    bundle whose comment the ANSI code page cannot encode ended verify in a
+    UnicodeEncodeError traceback. The file is written as UTF-8."""
+
+    def test_genuine_bundle_with_non_latin_key_comment_verifies(
+            self, tmp_path, monkeypatch, capsys):
+        proj = tmp_path / "proj"
+        rpack = _deploy_v12_project(proj)
+        monkeypatch.chdir(proj)
+        bundle = json.loads(rpack.read_text(encoding="utf-8"))
+        for key in ("root_digest", "signature"):
+            del bundle[key]
+        bundle["public_key"] = _test_key_with_comment(_NON_LATIN_COMMENT)
+        bundle["root_digest"] = fp.sha256_hex(fp.canonical_json(bundle))
+        bundle["signature"] = fp.sign_ed25519(
+            bundle["root_digest"], _test_signing_key()[0])
+        rpack.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+        verdicts = _verify_four_modes(["--rpack", str(rpack)], capsys)
+        assert [v[0] for v in verdicts] == [0, 0, 0, 0]
+        for _, out, _ in verdicts[:2]:
+            output = json.loads(out)
+            assert (output["verified"], output["errors"], output["warnings"]) == (
+                True, [], [])
+            assert [c["status"] for c in output["checks"]
+                    if c["name"] == "signature"] == ["ok"]
+        for _, out, _ in verdicts[2:]:
+            assert out.splitlines()[0] == "## \u2705 VERIFIED"
+
+        # The same through the real command line, in the three forms. With a
+        # UTF-8 locale the allowed-signers file has the same bytes whether or
+        # not the write names UTF-8, so on Linux the runs are repeated under
+        # the C locale with Python's UTF-8 mode and locale coercion off: the
+        # locale codec is ASCII there, and a write that names no encoding
+        # fails. Linux only: that environment has not been run on macOS.
+        envs = [None]
+        if sys.platform == "linux":
+            c_locale = dict(os.environ, LC_ALL="C", PYTHONUTF8="0",
+                            PYTHONCOERCECLOCALE="0")
+            codec = subprocess.run(
+                [sys.executable, "-c",
+                 "import locale; print(locale.getpreferredencoding(False))"],
+                env=c_locale, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, encoding="utf-8", timeout=60).stdout.strip()
+            with pytest.raises(UnicodeEncodeError):
+                _NON_LATIN_COMMENT.encode(codec)
+            envs.append(c_locale)
+        for env in envs:
+            for form in ([], ["--strict"], ["--format", "markdown"]):
+                r = subprocess.run(
+                    [sys.executable, str(FORGEPROOF_PY), "verify", "--rpack",
+                     ".forgeproof/issue-1.rpack", *form], cwd=proj, env=env,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    encoding="utf-8", timeout=60)
+                assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
+                if form == ["--format", "markdown"]:
+                    assert r.stdout.splitlines()[0] == "## \u2705 VERIFIED"
+                else:
+                    assert json.loads(r.stdout)["verified"] is True
+
+    def test_allowed_signers_file_is_utf8_whatever_the_locale_codec(
+            self, monkeypatch):
+        """Every write_text() that names no encoding is made to encode with
+        cp1252, as it does on a Windows machine with that ANSI code page. So
+        this fails on every platform if the allowed-signers write names no
+        encoding, and the bytes ssh-keygen is handed are pinned."""
+        _skip_without_sshkeygen()
+        with pytest.raises(UnicodeEncodeError):
+            _NON_LATIN_COMMENT.encode("cp1252")
+        public_key = _test_key_with_comment(_NON_LATIN_COMMENT)
+        signature = fp.sign_ed25519("0" * 64, _test_signing_key()[0])
+
+        real_write = Path.write_text
+
+        def write_text(self, data, encoding=None, *args, **kwargs):
+            return real_write(self, data, encoding or "cp1252", *args, **kwargs)
+        monkeypatch.setattr(Path, "write_text", write_text)
+
+        real_run = fp.run
+        handed = []
+
+        def run(cmd, **kwargs):
+            handed.append(Path(cmd[cmd.index("-f") + 1]).read_bytes())
+            return real_run(cmd, **kwargs)
+        monkeypatch.setattr(fp, "run", run)
+
+        assert fp.verify_signature("0" * 64, signature, public_key) is True
+        assert [raw.splitlines() for raw in handed] == [
+            [f"forgeproof {public_key}".encode("utf-8")]]

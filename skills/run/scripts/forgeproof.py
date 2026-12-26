@@ -2,7 +2,7 @@
 """ForgeProof — Ed25519-signed SHA-256 hash chain provenance engine.
 
 Python 3.11+ stdlib only. No pip dependencies.
-Cryptographic signing via ssh-keygen (OpenSSH 8.0+).
+Cryptographic signing via ssh-keygen (OpenSSH 8.1+).
 
 Subcommands:
     preflight   Check core dependencies (gh, ssh-keygen, python)
@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,7 +42,7 @@ from typing import Any
 CHAIN_DIR = Path(".forgeproof")
 # Mirrors .claude-plugin/plugin.json, which stays the single source of
 # version truth — a sync test fails the build if the two ever drift.
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.4.1"
 RPACK_VERSION = "1.1.0"
 # Every bundle format version ever shipped. Membership-only and append-only:
 # NEVER an ordering, and no version implies any particular key is present
@@ -85,6 +86,8 @@ def read_json_file(path: Path, what: str) -> Any:
         text = path.read_text(encoding="utf-8-sig")  # tolerate a UTF-8 BOM
     except OSError as e:
         die(f"cannot read {what} ({path}): {e}")
+    except UnicodeDecodeError as e:
+        die(f"{what} is not UTF-8 text ({path}): {e}")
     try:
         return json.loads(text)
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
@@ -179,7 +182,8 @@ def sign_ed25519(message: str, key_path: Path) -> str:
         data_path.unlink(missing_ok=True)
 
 
-def verify_signature(message: str, signature: str, public_key: str) -> bool:
+def verify_signature(message: str, signature: str, public_key: str,
+                     timeout: float | None = None) -> bool:
     """Verify an ssh-keygen signature against a public key string."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
@@ -191,7 +195,7 @@ def verify_signature(message: str, signature: str, public_key: str) -> bool:
         sig_path.write_text(signature)
         # Write allowed signers file (principal = "forgeproof")
         allowed_path = tmpdir / "allowed_signers"
-        allowed_path.write_text(f"forgeproof {public_key}\n")
+        allowed_path.write_text(f"forgeproof {public_key}\n", encoding="utf-8")
 
         result = run([
             "ssh-keygen", "-Y", "verify",
@@ -199,8 +203,48 @@ def verify_signature(message: str, signature: str, public_key: str) -> bool:
             "-I", "forgeproof",
             "-n", "forgeproof",
             "-s", str(sig_path),
-        ], input=message)
+        ], input=message, timeout=timeout)
         return result.returncode == 0
+
+
+# Known answer for the ssh-keygen capability probe: a throwaway Ed25519 key
+# made for this purpose only (its private half was deleted when these lines
+# were written) and its SSHSIG signature, namespace "forgeproof", over the
+# message. Verifying it needs no private key and no passphrase, so ssh-keygen
+# has nothing to ask.
+_SSHSIG_PROBE_MESSAGE = "forgeproof-preflight"
+_SSHSIG_PROBE_PUBLIC_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO5iqKmq1I8XQp9PD9sfkTiOK33b9/qsSTraxzw04qhi"
+    " forgeproof-preflight")
+_SSHSIG_PROBE_SIGNATURE = (
+    "-----BEGIN SSH SIGNATURE-----\n"
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg7mKoqarUjxdCn08P2x+ROI4rfd\n"
+    "v3+qxJOtrHPDTiqGIAAAAKZm9yZ2Vwcm9vZgAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gt\n"
+    "ZWQyNTUxOQAAAEAbHU11U48IXUptfJAYQx/Mppbmmam1D+o1V2TYenYoXw7UIRl1ewqQTK\n"
+    "+wbItHg1AyoPUUeHGUx9kDasdfAaUG\n"
+    "-----END SSH SIGNATURE-----")
+# The probe ran and ssh-keygen refused the known answer: the one outcome that
+# says this ssh-keygen cannot do `-Y verify`.
+_SSHSIG_PROBE_REFUSED = ("ssh-keygen found but `-Y verify` failed; ForgeProof "
+                         "needs OpenSSH 8.1 or later")
+
+
+def sshsig_supported() -> tuple[bool, str]:
+    """Whether this machine's ssh-keygen can do `-Y verify` (OpenSSH 8.1+),
+    with the reason. One known-answer verification: message on stdin through
+    a pipe, and a timeout, so it can never wait on a prompt."""
+    try:
+        ok = verify_signature(_SSHSIG_PROBE_MESSAGE, _SSHSIG_PROBE_SIGNATURE,
+                              _SSHSIG_PROBE_PUBLIC_KEY, timeout=10)
+    except subprocess.TimeoutExpired:
+        return False, "ssh-keygen -Y verify did not finish within 10 seconds"
+    except OSError:
+        if shutil.which("ssh-keygen") is None:
+            return False, "ssh-keygen not found"
+        return False, "ssh-keygen could not be started"
+    if not ok:
+        return False, _SSHSIG_PROBE_REFUSED
+    return True, "ssh-keygen -Y verify works"
 
 
 SSHSIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"
@@ -649,15 +693,20 @@ def cmd_preflight(_args: argparse.Namespace) -> None:
         "install": "Run: gh auth login",
     })
 
-    # ssh-keygen: availability via PATH lookup ONLY. Never spawn a bare
-    # ssh-keygen probe — `-h` is not a help flag (it means "host certificate")
-    # and invoking it starts INTERACTIVE key generation that blocks forever
-    # on a stdin prompt.
+    # ssh-keygen: availability via PATH lookup, then ONE known-answer
+    # `-Y verify` (sshsig_supported) to prove the 8.1 floor. Never spawn a
+    # bare ssh-keygen probe — `-h` is not a help flag (it means "host
+    # certificate") and invoking it starts INTERACTIVE key generation that
+    # blocks forever on a stdin prompt.
     has_sshkeygen = shutil.which("ssh-keygen") is not None
+    sshkeygen_ok, sshkeygen_detail = (
+        sshsig_supported() if has_sshkeygen else (False, "ssh-keygen not found"))
     checks.append({
         "dependency": "ssh-keygen",
-        "ok": has_sshkeygen,
-        "install": "Install OpenSSH 8.0+ (included on macOS/Linux)",
+        "ok": sshkeygen_ok,
+        "detail": sshkeygen_detail,
+        "install": ("Install OpenSSH 8.1+ (included on macOS/Linux; on Windows, "
+                    "run Windows Update or install Git for Windows)"),
     })
 
     # Python version
@@ -1814,6 +1863,148 @@ def resolve_verify_anchor(rpack_path: Path, project_root: str | None) -> Path:
     return parent
 
 
+def _plain_spelling(path: str) -> str:
+    """On Windows, `\\\\?\\C:\\x` as `C:\\x` and `\\\\?\\UNC\\host\\share`
+    (in any case) as `\\\\host\\share`. Any other path is returned as it is,
+    including a `\\\\?\\` path that names neither a drive nor a share."""
+    if os.name == "nt" and path.startswith("\\\\?\\"):
+        rest = path[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if rest[:1].isascii() and rest[:1].isalpha() and rest[1:3] == ":\\":
+            return rest
+    return path
+
+
+def _ascii_fold(path: str) -> str:
+    """On Windows, `path` with ASCII letters in lower case and nothing else
+    changed. os.path.normcase folds more than the filesystem does, so a
+    directory whose name only looks like the root's could pass for it."""
+    if os.name != "nt":
+        return path
+    return path.translate({upper: upper + 32 for upper in range(65, 91)})
+
+
+def _is_link(path: str) -> bool:
+    """A symbolic link or, on Windows, a junction: os.readlink reads both
+    without opening what they name."""
+    if os.path.islink(path):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, ValueError):
+        return False
+
+
+def _root_forms(root: Path) -> "tuple[str, ...]":
+    """The spellings of a confinement root: as given, resolved, and resolved
+    with only ASCII case folded. Each ends with a separator, so a drive root
+    and a share root contain their children like any other directory.
+
+    The root is the verifier's own choice (the anchor or the working
+    directory), so resolving it is safe. It is done once per root. A root
+    that cannot be named (a relative one when the working directory is gone)
+    has no forms, and nothing is inside it."""
+    try:
+        lexical = os.path.normcase(os.path.abspath(root))
+    except OSError:
+        return ()
+    try:
+        resolved = _plain_spelling(os.path.realpath(root))
+    except (OSError, ValueError):
+        resolved = lexical
+    return tuple(form.rstrip(os.sep) + os.sep for form in (
+        lexical, os.path.normcase(resolved), _ascii_fold(resolved)))
+
+
+def _confined(roots: "tuple[str, ...]", candidate: Path,
+              recorded: Path) -> "bool | None":
+    """Whether verify may open `candidate`: a root as the verifier spelled
+    it, joined with `recorded`, the part that comes from the bundle.
+
+    True: it lies inside the root. False: it leaves the root. None: no
+    filesystem can represent it (an embedded NUL); every lookup of such a
+    path already fails.
+
+    Three steps, in this order. (1) Spelling, with no filesystem access: the
+    normalized absolute path must lie inside the root as given or as
+    resolved, so another drive, a UNC host, or a `..` climb is refused
+    untouched. (2) A walk over the path the system would open, from the root
+    down: each symbolic link or junction is read, never followed, and its
+    target must itself lie inside the root; on POSIX, where `..` is taken
+    from wherever the walk has arrived, a `..` at or above the root is
+    refused. Steps 1 and 2 ask nothing of any place outside the root. (3)
+    The resolved location of `candidate`, the same object the caller then
+    opens, must lie inside the resolved root, with only ASCII case folded.
+    Resolving looks at where the path leads, so this step can touch a place
+    outside the root (without reading it) when the first two let through a
+    path that leaves: a reparse point that is neither kind of link, or a
+    name the lexical comparison folds and the filesystem does not."""
+    def at(path: str) -> str:
+        return path.rstrip(os.sep) + os.sep
+
+    def inside(path: str) -> bool:
+        return at(os.path.normcase(path)).startswith(roots[:2])
+
+    try:
+        if not roots or not inside(os.path.abspath(candidate)):
+            return False
+        # Windows collapses `..` as text before it opens a path, so the
+        # collapsed spelling is the path opened. POSIX does not.
+        if os.name == "nt":
+            pending = os.path.abspath(candidate)
+        else:
+            pending = os.path.join(roots[0], recorded)
+        hops = 0
+        while True:
+            # Components are joined with the separator and nothing else:
+            # os.path.join would take `d:s` for a path on another drive.
+            drive, tail = os.path.splitdrive(pending)
+            current = drive + os.sep
+            # Components below the root so far; None until it is reached.
+            below = 0 if at(os.path.normcase(current)) in roots[:2] else None
+            parts = [p for p in tail.split(os.sep) if p and p != os.curdir]
+            for i, part in enumerate(parts):
+                if part == os.pardir:
+                    if not below:
+                        return False
+                    current = os.path.dirname(current)
+                    below -= 1
+                    continue
+                parent = current
+                current = at(parent) + part
+                if below is None:
+                    if at(os.path.normcase(current)) in roots[:2]:
+                        below = 0
+                    continue
+                below += 1
+                if not _is_link(current):
+                    continue
+                hops += 1
+                if hops > 40:
+                    return False
+                target = _plain_spelling(os.readlink(current))
+                if os.name == "nt" and target.startswith("\\\\?\\"):
+                    return False
+                target = os.path.join(parent, target)
+                if not inside(os.path.normpath(target)):
+                    return False
+                pending = os.sep.join([target, *parts[i + 1:]])
+                if os.name == "nt":
+                    pending = os.path.abspath(pending)
+                break
+            else:
+                break
+        resolved = _ascii_fold(_plain_spelling(os.path.realpath(candidate)))
+        return at(resolved).startswith(roots[2])
+    except ValueError:
+        return None
+    except OSError:
+        return False
+
+
 def cmd_verify(args: argparse.Namespace) -> None:
     """Verify a .rpack bundle's integrity."""
     rpack_path = Path(args.rpack)
@@ -1849,16 +2040,22 @@ def cmd_verify(args: argparse.Namespace) -> None:
     # version: an audit report must describe the bundle it verified, not the
     # verifier that ran.
     format_ok = bundle.get("format") == RPACK_FORMAT
-    version_known = bundle.get("version") in KNOWN_RPACK_VERSIONS
+    version_malformed = isinstance(bundle.get("version"), (list, dict))
+    version_known = (not version_malformed
+                     and bundle.get("version") in KNOWN_RPACK_VERSIONS)
     unknown_version_msg = (
         f"Unknown bundle version: {bundle.get('version')} "
         f"(known: {', '.join(sorted(KNOWN_RPACK_VERSIONS))})")
     if not format_ok:
         errors.append(f"Unknown format: {bundle.get('format')}")
-    if not version_known:
+    if version_malformed:
+        errors.append("Bundle malformed: version is an array or object")
+    elif not version_known:
         warnings.append(unknown_version_msg)
     if not format_ok:
         check("format", "fail", f"Unknown format: {bundle.get('format')}")
+    elif version_malformed:
+        check("format", "fail", "Bundle malformed: version is an array or object")
     elif not version_known:
         check("format", "warn", unknown_version_msg)
     else:
@@ -1894,16 +2091,33 @@ def cmd_verify(args: argparse.Namespace) -> None:
         # is already a mismatch error above; guard here so verify_signature is
         # never handed a non-str (which crashed on write_text) — a malformed
         # bundle fails cleanly instead of tracebacking.
-        sig_ok = (isinstance(stored_digest, str)
-                  and verify_signature(stored_digest, stored_signature, public_key))
+        # Only a working ssh-keygen that rejects the signature is evidence of
+        # tampering. None on PATH, or one without -Y (before OpenSSH 8.1),
+        # means the signature was not checked; the capability probe runs
+        # only after ssh-keygen was asked and said no, and only a probe that
+        # ran and was refused changes the answer (one that stalled or could
+        # not be started says nothing about -Y).
+        sig_ok = False
+        sig_failed = "Ed25519 signature verification FAILED"
+        if isinstance(stored_digest, str):
+            try:
+                sig_ok = verify_signature(stored_digest, stored_signature, public_key)
+                if not sig_ok and sshsig_supported() == (False, _SSHSIG_PROBE_REFUSED):
+                    sig_failed = ("Signature not checked: this ssh-keygen does not "
+                                  "support -Y verify (OpenSSH 8.1+ required)")
+            except FileNotFoundError:
+                if shutil.which("ssh-keygen") is not None:
+                    raise
+                sig_failed = ("Signature not checked: ssh-keygen not found "
+                              "(OpenSSH 8.1+ required)")
         if not sig_ok:
-            errors.append("Ed25519 signature verification FAILED")
+            errors.append(sig_failed)
         elif not errors:
             info("Signature: OK")
         if canonical_ok and sig_ok:
             check("signature", "ok", "Ed25519 signature valid for stored root digest")
         elif not sig_ok:
-            check("signature", "fail", "Ed25519 signature verification FAILED")
+            check("signature", "fail", sig_failed)
         else:
             check("signature", "fail", "signature not canonical SSHSIG")
     elif not stored_signature:
@@ -1928,15 +2142,52 @@ def cmd_verify(args: argparse.Namespace) -> None:
     # pre-v1.2.0 cwd-relative path so existing layouts are untouched.
     issue_field = bundle.get("issue")
     issue_num = str(issue_field.get("number", "")) if isinstance(issue_field, dict) else ""
+    chain_outside = False
+    anchor_roots = _root_forms(anchor)
+    cwd_roots = _root_forms(Path("."))
     if issue_num:
+        # The name is built from bundle content (issue.number), so each
+        # candidate is opened only inside its root's .forgeproof directory,
+        # and only if that directory (which may be a link) is itself inside
+        # the root. The directory is judged first: nothing resolves it before.
+        def chain_confined(roots: "tuple[str, ...]", base: Path,
+                           candidate: Path) -> bool:
+            return (_confined(roots, base / CHAIN_DIR, CHAIN_DIR) is not False
+                    and _confined(_root_forms(base / CHAIN_DIR), candidate,
+                                  chain_path(issue_num).relative_to(CHAIN_DIR))
+                    is not False)
         anchored_chain = anchor / chain_path(issue_num)
-        chain_file = anchored_chain if anchored_chain.is_file() else chain_path(issue_num)
+        anchored_ok = chain_confined(anchor_roots, anchor, anchored_chain)
+        if anchored_ok and anchored_chain.is_file():
+            chain_file = anchored_chain
+        elif chain_confined(cwd_roots, Path("."), chain_path(issue_num)):
+            chain_file = chain_path(issue_num)
+        elif anchored_ok:
+            chain_file = anchored_chain
+        else:
+            chain_file = None
+            chain_outside = True
     else:
         chain_file = None
     chain_found = bool(chain_file and chain_file.is_file())
     chain_blocks: list | None = None
+    chain_decodable = True
     if chain_found:
-        actual_chain_hash = sha256_hex(chain_file.read_text())
+        try:
+            chain_text = chain_file.read_text()
+            try:
+                chain_file.read_text(encoding="utf-8-sig")  # step 5's read
+            except OSError:
+                pass  # step 5 reads it again and reports it
+        except UnicodeDecodeError:
+            chain_decodable = False
+    if not chain_decodable:
+        errors.append("Chain hash mismatch: chain file has been modified since bundle was signed")
+        check("chain_hash", "fail",
+              "chain file has been modified since bundle was signed")
+        check("chain_linkage", "fail", "chain file is not decodable text")
+    elif chain_found:
+        actual_chain_hash = sha256_hex(chain_text)
         if actual_chain_hash != bundle.get("chain_hash"):
             errors.append(f"Chain hash mismatch: chain file has been modified since bundle was signed")
             check("chain_hash", "fail",
@@ -1984,6 +2235,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
     else:
         missing_msg = (f"Chain file not found ({chain_file}). Cannot verify chain integrity. "
                        "This is normal if verifying a bundle from another repository.")
+        if chain_outside:
+            missing_msg = ("Chain file path outside the project root, not checked. "
+                           "Cannot verify chain integrity.")
         if strict:
             errors.append(STRICT_PREFIX + missing_msg)
             check("chain_hash", "fail", STRICT_PREFIX + missing_msg)
@@ -1998,15 +2252,54 @@ def cmd_verify(args: argparse.Namespace) -> None:
     artifacts_missing = 0
     artifacts_tampered = 0
     artifact_rows: list[dict] = []
-    for artifact in bundle.get("artifacts", []):
+    artifacts_malformed: list[str] = []
+    artifact_entries = bundle.get("artifacts", [])
+    if not isinstance(artifact_entries, list):
+        # {} and "" were always read as no artifacts; anything else is malformed.
+        if artifact_entries not in ({}, ""):
+            artifacts_malformed.append("Bundle malformed: artifacts is not an array")
+            errors.append(artifacts_malformed[-1])
+        artifact_entries = []
+    for i, artifact in enumerate(artifact_entries):
+        if not isinstance(artifact, dict):
+            artifacts_malformed.append(
+                f"Bundle malformed: artifact entry {i} is not an object")
+            errors.append(artifacts_malformed[-1])
+            continue
+        if not isinstance(artifact.get("path"), str):
+            artifacts_malformed.append(
+                f"Bundle malformed: artifact entry {i} has no string path")
+            errors.append(artifacts_malformed[-1])
+            continue
         recorded_path = Path(artifact["path"])
         anchored_artifact = anchor / recorded_path
         # Deliberate asymmetry: the chain path uses is_file() with a cwd
         # fallback; exists() here makes a directory squatting at the anchored
         # path resolve to it and fail closed below as "not a file".
-        artifact_path = anchored_artifact if anchored_artifact.exists() else recorded_path
+        # Each candidate is opened only inside the root it resolves against;
+        # when both are inside, this is the pre-v1.4.1 lookup unchanged.
+        anchored_ok = _confined(anchor_roots, anchored_artifact,
+                                recorded_path) is not False
+        if anchored_ok and anchored_artifact.exists():
+            artifact_path = anchored_artifact
+        elif _confined(cwd_roots, recorded_path, recorded_path) is not False:
+            artifact_path = recorded_path
+        elif anchored_ok:
+            artifact_path = anchored_artifact
+        else:
+            artifact_path = None
         row_status = "checked"
-        if artifact_path.is_file():
+        if artifact_path is None:
+            # Not "not found": the verifier did not look.
+            outside_msg = ("Artifact path outside the project root, not checked: "
+                           f"{artifact['path']}")
+            if strict:
+                errors.append(STRICT_PREFIX + outside_msg)
+            else:
+                warnings.append(outside_msg)
+            artifacts_missing += 1
+            row_status = "outside"
+        elif artifact_path.is_file():
             try:
                 actual_hash = sha256_file(artifact_path)
             except OSError as e:
@@ -2017,6 +2310,11 @@ def cmd_verify(args: argparse.Namespace) -> None:
                 artifact_rows.append({"path": artifact["path"],
                                       "sha256": artifact.get("sha256", ""),
                                       "status": "tampered"})
+                continue
+            if "sha256" not in artifact:
+                artifacts_malformed.append(
+                    f"Bundle malformed: artifact entry {i} has no sha256")
+                errors.append(artifacts_malformed[-1])
                 continue
             if actual_hash != artifact["sha256"]:
                 errors.append(f"Artifact tampered: {artifact['path']} hash mismatch")
@@ -2045,7 +2343,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
     if artifacts_missing > 0:
         info(f"Artifacts: {artifacts_missing} files not found (may be in a different checkout)")
 
-    if artifacts_tampered > 0:
+    if artifacts_malformed:
+        check("artifacts", "fail", "; ".join(artifacts_malformed[:3]))
+    elif artifacts_tampered > 0:
         check("artifacts", "fail",
               f"{artifacts_tampered} tampered/unreadable, {artifacts_checked} checked, "
               f"{artifacts_missing} missing")
@@ -2057,11 +2357,24 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
     # 7. Check requirement coverage
     eval_info = bundle.get("evaluation", {})
+    eval_malformed = ""
+    if not isinstance(eval_info, dict):
+        eval_malformed = "Bundle malformed: evaluation is not an object"
+        eval_info = {}
     eval_status = eval_info.get("status", "unknown")
     uncovered = eval_info.get("uncovered_requirements", [])
     if uncovered:
-        warnings.append(f"Uncovered requirements: {', '.join(uncovered)}")
-        check("coverage", "warn", f"Uncovered requirements: {', '.join(uncovered)}")
+        try:
+            uncovered_msg = f"Uncovered requirements: {', '.join(uncovered)}"
+        except TypeError:
+            eval_malformed = ("Bundle malformed: evaluation.uncovered_requirements "
+                              "is not a list of strings")
+    if eval_malformed:
+        errors.append(eval_malformed)
+        check("coverage", "fail", eval_malformed)
+    elif uncovered:
+        warnings.append(uncovered_msg)
+        check("coverage", "warn", uncovered_msg)
     else:
         check("coverage", "ok",
               f"requirement coverage {eval_info.get('requirement_coverage', 'n/a')}")
@@ -2622,7 +2935,7 @@ def cmd_gate_pr(_args: argparse.Namespace) -> None:
     # allows iff at least one candidate is structurally valid.
     for candidate in CHAIN_DIR.glob("*.rpack"):
         try:
-            data = json.loads(candidate.read_text(encoding="utf-8"))
+            data = json.loads(candidate.read_text(encoding="utf-8-sig"))
         except Exception:
             # Any failure — unreadable, invalid JSON, or RecursionError on
             # deeply nested input — means this candidate is not a usable bundle.
